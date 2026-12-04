@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#111a2e">
+  <title>ログイン | TUTI CRM</title>
+  <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/app.css">
+  <script src="/static/login.js" defer></script>
+</head>
+<body class="login-body">
+  <main class="login-shell">
+    <section class="login-story">
+      <div class="login-brand"><span class="brand-mark">T</span><span><strong>TUTI</strong> CRM</span></div>
+      <div class="login-story-copy">
+        <p class="eyebrow light">TUTI ADMIN CONSOLE</p>
+        <h1>全テナントの契約を、<br><em>管理者の目線</em>で<br>ひと目で。</h1>
+        <p>管理者SSOでログインし、管理APIから契約先・ライセンス・請求書を読み取ります。<br>テナントAPIキーの登録は不要です。</p>
+      </div>
+      <div class="login-story-foot">
+        <span>管理者SSO</span><span>契約先</span><span>ライセンス</span><span>請求書</span>
+      </div>
+    </section>
+    <section class="login-panel">
+      <div class="login-box">
+        <p class="eyebrow">WELCOME BACK</p>
+        <h2>ワークスペースにログイン</h2>
+        <p class="muted">登録済みの管理者アカウントでログインしてください。</p>
+        <form id="login-form" class="form-stack" action="/login" method="post" novalidate>
+          <label class="field">
+            <span>ユーザー名</span>
+            <input id="username" name="username" type="text" value="admin" autocomplete="username" required>
+          </label>
+          <label class="field">
+            <span>パスワード</span>
+            <input id="password" name="password" type="password" autocomplete="current-password" required>
+          </label>
+          <p id="login-error" class="form-error" role="alert" hidden></p>
+          <button id="login-submit" class="button primary wide" type="submit">ログイン</button>
+        </form>
+        <p id="demo-hint" class="demo-hint" hidden>デモ環境の初期パスワードは <code>demo</code> です。</p>
+        <p class="login-note">この画面はプロトタイプです。本番運用では <code>CRM_PASSWORD</code> と <code>CRM_SESSION_KEY</code> を必ず設定してください。</p>
+      </div>
+      <p class="login-copyright">TUTI CRM · Customer workspace</p>
+    </section>
+  </main>
+</body>
+</html>
