@@ -180,7 +180,7 @@ class AdminSyncTests(unittest.TestCase):
     def setUpClass(cls):
         cls.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
         threading.Thread(target=cls.server.serve_forever, daemon=True).start()
-        cls.base = f"https://2415.jp"
+        cls.base = "https://2415.jp"
         main.initialize()
 
     @classmethod

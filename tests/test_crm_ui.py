@@ -8,7 +8,6 @@ Runs headless Chromium/Edge against a real uvicorn process with a throwaway
 database, so it exercises the same static assets that ship. Skips when no
 browser binary is installed (CI) or when ``CRM_UI_E2E=0``.
 """
-import asyncio
 import inspect
 import json
 import os

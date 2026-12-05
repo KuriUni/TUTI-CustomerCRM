@@ -18,14 +18,13 @@ import hmac
 import io
 import json
 import os
-import re
 import secrets
 import sqlite3
 import threading
 import time
 import urllib.parse
 from contextlib import closing
-from datetime import date, datetime, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
