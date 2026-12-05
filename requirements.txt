@@ -1,4 +1,4 @@
-# TUTI CRM runtime. Versions follow xrea-source/requirements.txt where shared.
+# TUTI CRM runtime. Versions follow KuriUni/API's requirements.txt where shared.
 fastapi==0.162.0
 pydantic==2.14.2
 uvicorn==0.54.0

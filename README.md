@@ -37,7 +37,7 @@ TUTI の管理者コンソールです。**管理者SSOで1回ログイン**す�
 ## 起動方法
 
 ```powershell
-cd "$env:USERPROFILE\Documents\API\customer-crm"
+cd <このリポジトリをクローンしたディレクトリ>
 .\.venv\Scripts\python.exe -m uvicorn main:app --host 127.0.0.1 --port 8766
 ```
 
@@ -62,7 +62,7 @@ CRM は**読み取り専用**です。本番の課金API（`ha/api-billing-admin
 
 | 変数 | 既定値 | 内容 |
 | --- | --- | --- |
-| `CRM_DATA` | `customer-crm/data` | SQLite の保存ディレクトリ |
+| `CRM_DATA` | `data`（リポジトリ直下） | SQLite の保存ディレクトリ |
 | `CRM_USER` | `admin` | アプリのログインユーザー名 |
 | `CRM_NAME` | `管理者` | 画面に表示する名前 |
 | `CRM_PASSWORD` | 未設定時 `demo` | アプリのログインパスワード |
@@ -85,7 +85,7 @@ CRM は**読み取り専用**です。本番の課金API（`ha/api-billing-admin
 
 ## セキュリティ
 
-診断結果と残存リスクは `docs/SECURITY-AUDIT.md` にまとめています。運用時の前提:
+診断結果と残存リスクは、接続先の KuriUni/API リポジトリにある `docs/SECURITY-AUDIT.md` にまとめています（このリポジトリには含まれません）。運用時の前提:
 
 - `CRM_PASSWORD` と `CRM_SESSION_KEY` を必ず設定し、`127.0.0.1` のみで待ち受ける。`CRM_PASSWORD` 未設定の
   デモモードはループバック以外からのログインを拒否します。
@@ -129,6 +129,7 @@ CRM は**読み取り専用**です。本番の課金API（`ha/api-billing-admin
 - `GET /api/export/licenses.csv`（`q`, `state`, `tenant_id`）
 - `GET /api/export/invoices.csv`（`q`, `status`, `tenant_id`, `stripe`。決済状態・失敗理由・更新時刻も出力）
 - `GET /api/notifications` / `POST /api/notifications/test`
+- `GET /api/production/health`（本番ノードの応答・レイテンシ、30秒キャッシュ）
 
 ## 制限事項
 
@@ -140,8 +141,8 @@ CRM は**読み取り専用**です。本番の課金API（`ha/api-billing-admin
 ## テスト
 
 ```powershell
-cd "$env:USERPROFILE\Documents\API"
-customer-crm\.venv\Scripts\python.exe -m unittest tests.test_tuti_crm tests.test_notifications tests.test_crm_time -v
+cd <このリポジトリをクローンしたディレクトリ>
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
 管理APIはローカルの擬似サーバーに対して検証し、SSOはループバックのstate照合までを検証します（外部通信なし）。
