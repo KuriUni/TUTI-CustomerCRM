@@ -28,7 +28,7 @@ import urllib.parse
 import urllib.request
 
 import crm_time
-from datetime import date, timedelta
+from datetime import timedelta
 from email.message import EmailMessage
 from typing import Callable, Optional
 
@@ -116,7 +116,6 @@ def fingerprint(items: dict) -> str:
 
 def compose(items: dict) -> tuple[str, str]:
     expiring, expired = items["expiring"], items["expired"]
-    today_date = crm_time.today_jst()
     subject = f"[TUTI CRM] 期限間近 {len(expiring)}件 / 期限切れ {len(expired)}件"
     lines = []
     if expiring:

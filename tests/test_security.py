@@ -4,7 +4,6 @@ Each test pins a finding from the audit: CSV formula injection, pre-login
 information disclosure, cookie/header hardening, login throttling, and the
 notification channel guards (Slack URL scheme, SMTP credentials over TLS).
 """
-import json
 import os
 import pathlib
 import sys
