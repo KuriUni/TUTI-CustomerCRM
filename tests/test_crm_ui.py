@@ -372,10 +372,46 @@ class CrmBrowserTests(unittest.TestCase):
         href = self._evaluate("""document.querySelector('a[href^="/api/export/invoices.csv"]')?.getAttribute('href')""")
         self.assertIn("overdue=1", href)
 
+    def test_cancellation_and_note_flow(self):
+        def cleanup_records():
+            with contextlib.closing(sqlite3.connect(self.temp_path / "tuti-crm.sqlite3")) as db:
+                db.execute("DELETE FROM cancellations WHERE reason=?", ("E2E契約終了",))
+                db.execute("DELETE FROM tenant_notes WHERE body=?", ("E2E電話メモ",))
+                db.commit()
+        self.addCleanup(cleanup_records)
+        self._goto("/login")
+        self._login()
+        self._goto("/#/tenants/12")
+        self._wait("!!document.querySelector('form[data-cancel-form]')")
+        self._evaluate("""(() => {
+            const form = document.querySelector('form[data-cancel-form]');
+            form.querySelector('input[name=reason]').value = 'E2E契約終了';
+            form.querySelector('textarea[name=note]').value = 'E2E解約メモ';
+            form.requestSubmit(); return true; })()""")
+        self._wait("document.body.textContent.includes('E2E契約終了')"
+                   " && document.body.textContent.includes('解約済みにする')",
+                   label="the scheduled cancellation")
+        self._evaluate("""(() => {
+            const form = document.querySelector('form[data-note-form]');
+            form.querySelector('textarea').value = 'E2E電話メモ';
+            form.requestSubmit(); return true; })()""")
+        self._wait("document.body.textContent.includes('E2E電話メモ')", label="the customer note")
+        self._goto("/#/cancellations")
+        self._wait("document.body.textContent.includes('E2E契約終了') && "
+                   "!!document.querySelector('button[data-cancel-status][data-status=\"done\"]')",
+                   label="the cancellation list")
+        self._evaluate("document.querySelector('button[data-cancel-status][data-status=\"done\"]').click()")
+        self._wait("""(async () => {
+            const data = await (await fetch('/api/cancellations')).json();
+            return (data.items.find(row => row.reason === 'E2E契約終了') || {}).status === 'done';
+          })()""", label="the completed cancellation")
+        self.assertEqual(self.errors, [], "browser console reported errors")
+
     def test_console_stays_clean(self):
         self._goto("/login")
         self._login()
-        for path in ("/#/dashboard", "/#/tenants", "/#/licenses", "/#/billing", "/#/connection"):
+        for path in ("/#/dashboard", "/#/tenants", "/#/licenses", "/#/billing", "/#/cancellations",
+                     "/#/connection"):
             self._goto(path)
             self._wait("!!document.querySelector('#view')")
             time.sleep(0.3)

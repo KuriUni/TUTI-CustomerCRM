@@ -7,7 +7,8 @@ the app reads the admin APIs used by the admin center:
     ha/api-billing-admin.php invoices
 
 Nothing is registered per tenant and no tenant API key is stored anywhere.
-The app only reads; issuing, pausing or invoicing stays in the admin center.
+The app only reads TUTI; issuing, pausing or invoicing stays in the admin center.
+Cancellation planning and customer notes are stored locally in the CRM.
 """
 from __future__ import annotations
 
@@ -24,6 +25,7 @@ import threading
 import time
 import urllib.parse
 from contextlib import closing
+from datetime import date
 from pathlib import Path
 from typing import Optional
 
@@ -67,6 +69,7 @@ def env_base() -> str:
 LICENSE_STATES = ("active", "paused", "expired", "expiring", "revoked")
 STATE_LABELS = {"active": "有効", "paused": "停止", "expired": "期限切れ", "expiring": "期限間近", "revoked": "失効"}
 INVOICE_LABELS = {"draft": "下書き", "issued": "発行済み", "paid": "入金済み", "void": "無効"}
+CANCELLATION_LABELS = {"scheduled": "解約予定", "done": "解約済み", "withdrawn": "撤回"}
 TENANT_STATUS_LABELS = {"active": "有効", "suspended": "停止", "deleted": "削除"}
 
 LOGIN_WINDOW_SECONDS = 300
@@ -269,6 +272,28 @@ def initialize() -> None:
         CREATE INDEX IF NOT EXISTS licenses_state_idx ON licenses(state);
         CREATE INDEX IF NOT EXISTS invoices_status_idx ON invoices(status);
         CREATE INDEX IF NOT EXISTS invoices_tenant_idx ON invoices(tenant_id);
+        CREATE TABLE IF NOT EXISTS cancellations (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          tenant_id INTEGER NOT NULL,
+          effective_date TEXT NOT NULL DEFAULT '',
+          reason TEXT NOT NULL DEFAULT '',
+          note TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL DEFAULT 'scheduled',
+          created_at TEXT NOT NULL DEFAULT '',
+          updated_at TEXT NOT NULL DEFAULT '',
+          created_by TEXT NOT NULL DEFAULT ''
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS cancellations_open_idx
+          ON cancellations(tenant_id) WHERE status='scheduled';
+        CREATE INDEX IF NOT EXISTS cancellations_status_idx ON cancellations(status);
+        CREATE TABLE IF NOT EXISTS tenant_notes (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          tenant_id INTEGER NOT NULL,
+          body TEXT NOT NULL DEFAULT '',
+          created_at TEXT NOT NULL DEFAULT '',
+          created_by TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS tenant_notes_tenant_idx ON tenant_notes(tenant_id);
         """)
         for legacy in ("customers", "customer_cache", "companies", "contacts", "deals", "activities", "tasks", "tuti_cache"):
             db.execute(f"DROP TABLE IF EXISTS {legacy}")
@@ -351,6 +376,21 @@ class LoginIn(BaseModel):
 
 class BaseIn(BaseModel):
     base_url: str = Field(default="", max_length=300)
+
+
+class CancellationIn(BaseModel):
+    tenant_id: int = Field(ge=1)
+    effective_date: str = Field(min_length=10, max_length=10)
+    reason: str = Field(default="", max_length=200)
+    note: str = Field(default="", max_length=2000)
+
+
+class CancellationStatusIn(BaseModel):
+    status: str = Field(pattern="^(scheduled|done|withdrawn)$")
+
+
+class NoteIn(BaseModel):
+    body: str = Field(min_length=1, max_length=2000)
 
 
 @app.on_event("startup")
@@ -467,6 +507,30 @@ def _int_value(value, default: int = 0) -> int:
         return int(float(value))
     except (TypeError, ValueError):
         return default
+
+
+def _actor(session: dict) -> str:
+    return str(session.get("name") or session.get("sub") or "管理者")[:120]
+
+
+def _cancel_date(value: str) -> str:
+    """Keep cancellation dates as plain JST calendar days, not timestamps."""
+    try:
+        parsed = date.fromisoformat((value or "").strip())
+    except ValueError as exc:
+        raise HTTPException(422, "解約日は YYYY-MM-DD 形式で入力してください") from exc
+    if not 2000 <= parsed.year <= 2100:
+        raise HTTPException(422, "解約日が範囲外です")
+    return parsed.isoformat()
+
+
+def _cancel_item(db: sqlite3.Connection, cancel_id: int) -> Optional[dict]:
+    row = db.execute("""
+      SELECT c.*, COALESCE(t.name, "") AS tenant_name, COALESCE(t.slug, "") AS tenant_slug
+      FROM cancellations c LEFT JOIN tenants t ON t.tenant_id=c.tenant_id
+      WHERE c.id=?
+    """, (cancel_id,)).fetchone()
+    return dict(row) if row else None
 
 
 def _warn_days() -> int:
@@ -894,7 +958,8 @@ def _tenant_rows(db: sqlite3.Connection, sort: str = "") -> list:
         (SELECT COUNT(*) FROM licenses l WHERE l.tenant_id=t.tenant_id AND l.state='expiring') AS expiring_licenses,
         (SELECT COUNT(*) FROM invoices i WHERE i.tenant_id=t.tenant_id AND i.status='issued') AS unpaid_count,
         (SELECT COALESCE(SUM(i.total_yen),0) FROM invoices i WHERE i.tenant_id=t.tenant_id AND i.status='issued') AS unpaid_amount,
-        (SELECT COALESCE(SUM(i.total_yen),0) FROM invoices i WHERE i.tenant_id=t.tenant_id AND i.status='paid') AS paid_amount
+        (SELECT COALESCE(SUM(i.total_yen),0) FROM invoices i WHERE i.tenant_id=t.tenant_id AND i.status='paid') AS paid_amount,
+        (SELECT MIN(c.effective_date) FROM cancellations c WHERE c.tenant_id=t.tenant_id AND c.status='scheduled') AS cancel_date
       FROM tenants t ORDER BY {order}
     """).fetchall()
     return [dict(row) for row in rows]
@@ -918,7 +983,10 @@ def dashboard(request: Request) -> dict:
             (SELECT COUNT(*) FROM invoices WHERE status='issued' AND due_date<>'' AND due_date<?) AS overdue_count,
             (SELECT COALESCE(SUM(total_yen),0) FROM invoices WHERE status='issued' AND due_date<>'' AND due_date<?) AS overdue_amount,
             (SELECT COALESCE(SUM(total_yen),0) FROM invoices WHERE status='paid') AS paid_amount,
-            (SELECT COUNT(*) FROM invoices) AS invoices
+            (SELECT COUNT(*) FROM invoices) AS invoices,
+            (SELECT COUNT(*) FROM cancellations WHERE status='scheduled') AS cancel_scheduled,
+            (SELECT COUNT(*) FROM cancellations WHERE status='done') AS cancel_done,
+            (SELECT MIN(effective_date) FROM cancellations WHERE status='scheduled') AS next_cancel_date
         """, (today, today)).fetchone()
         recent = [dict(row) for row in db.execute(
             "SELECT * FROM invoices ORDER BY billing_period DESC, invoice_id DESC LIMIT 6").fetchall()]
@@ -943,6 +1011,11 @@ def dashboard(request: Request) -> dict:
             "overdue_count": counts["overdue_count"],
             "overdue_amount": counts["overdue_amount"],
             "paid_amount": counts["paid_amount"],
+        },
+        "cancellations": {
+            "scheduled": counts["cancel_scheduled"],
+            "done": counts["cancel_done"],
+            "next": counts["next_cancel_date"] or "",
         },
         "warn_days": _warn_days(),
         "tenants": top,
@@ -1041,6 +1114,14 @@ def tenant_detail(tenant_id: int, request: Request) -> dict:
           FROM invoices WHERE tenant_id=? GROUP BY billing_period
           ORDER BY billing_period DESC LIMIT 12
         """, (tenant_id,)).fetchall()]
+        cancellations = [dict(row) for row in db.execute("""
+          SELECT * FROM cancellations WHERE tenant_id=?
+          ORDER BY CASE status WHEN 'scheduled' THEN 0 WHEN 'done' THEN 1 ELSE 2 END,
+                   effective_date DESC, id DESC
+        """, (tenant_id,)).fetchall()]
+        notes = [dict(row) for row in db.execute(
+            "SELECT * FROM tenant_notes WHERE tenant_id=? ORDER BY id DESC LIMIT 50",
+            (tenant_id,)).fetchall()]
     return {
         "tenant": dict(tenant),
         "summary": {**dict(summary), **dict(billing)},
@@ -1048,6 +1129,9 @@ def tenant_detail(tenant_id: int, request: Request) -> dict:
         "licenses": licenses,
         "invoices": invoices,
         "monthly": monthly,
+        "cancellations": cancellations,
+        "open_cancellation": next((row for row in cancellations if row["status"] == "scheduled"), None),
+        "notes": notes,
     }
 
 
@@ -1184,6 +1268,134 @@ def invoices(request: Request, q: str = "", status: str = "", tenant_id: int = 0
             "sort": sort if sort in INVOICE_SORTS else "",
             "stripe": stripe if stripe in STRIPE_FILTERS else "",
             "overdue": bool(overdue)}
+
+
+# ---------------------------------------------------------------------------
+# Cancellations and customer notes (stored locally in the CRM)
+# ---------------------------------------------------------------------------
+@app.get("/api/cancellations")
+def cancellations(request: Request, status: str = "", tenant_id: int = 0) -> dict:
+    _require(request)
+    today = crm_time.today_jst().isoformat()
+    where, args = [], []
+    if status in CANCELLATION_LABELS:
+        where.append("c.status=?")
+        args.append(status)
+    if tenant_id:
+        where.append("c.tenant_id=?")
+        args.append(tenant_id)
+    clause = (" WHERE " + " AND ".join(where)) if where else ""
+    month = today[:7]
+    with closing(connect()) as db:
+        rows = db.execute(f"""
+          SELECT c.*, COALESCE(t.name, '') AS tenant_name, COALESCE(t.slug, '') AS tenant_slug
+          FROM cancellations c LEFT JOIN tenants t ON t.tenant_id=c.tenant_id{clause}
+          ORDER BY CASE c.status WHEN 'scheduled' THEN 0 WHEN 'done' THEN 1 ELSE 2 END,
+                   CASE WHEN c.status='scheduled' THEN c.effective_date END ASC,
+                   c.effective_date DESC, c.id DESC
+        """, tuple(args)).fetchall()
+        # Keep the page metrics global: filtering the table must not make a
+        # scheduled cancellation look absent (and re-enable a conflicting
+        # restore action).
+        totals = db.execute("""
+          SELECT COALESCE(SUM(CASE WHEN status='scheduled' THEN 1 ELSE 0 END),0) AS scheduled,
+                 COALESCE(SUM(CASE WHEN status='done' THEN 1 ELSE 0 END),0) AS done,
+                 COALESCE(SUM(CASE WHEN status='withdrawn' THEN 1 ELSE 0 END),0) AS withdrawn,
+                 COALESCE(SUM(CASE WHEN status='done' AND substr(effective_date,1,7)=?
+                              THEN 1 ELSE 0 END),0) AS done_this_month
+          FROM cancellations
+        """, (month,)).fetchone()
+    items = []
+    for row in rows:
+        item = dict(row)
+        item["due"] = item["status"] == "scheduled" and item["effective_date"] < today
+        items.append(item)
+    summary = dict(totals)
+    return {"items": items, "summary": summary, "today": today,
+            "status": status if status in CANCELLATION_LABELS else "", "tenant_id": tenant_id}
+
+
+@app.post("/api/cancellations")
+def create_cancellation(payload: CancellationIn, request: Request) -> dict:
+    session = _require(request, write=True)
+    effective = _cancel_date(payload.effective_date)
+    now = _now()
+    with closing(connect()) as db:
+        if not db.execute("SELECT 1 FROM tenants WHERE tenant_id=?", (payload.tenant_id,)).fetchone():
+            raise HTTPException(404, "契約先が見つかりません")
+        if db.execute("SELECT 1 FROM cancellations WHERE tenant_id=? AND status='scheduled'",
+                      (payload.tenant_id,)).fetchone():
+            raise HTTPException(409, "この契約先にはすでに解約予定があります")
+        try:
+            cursor = db.execute(
+                "INSERT INTO cancellations (tenant_id, effective_date, reason, note, status, "
+                "created_at, updated_at, created_by) VALUES (?,?,?,?,'scheduled',?,?,?)",
+                (payload.tenant_id, effective, payload.reason.strip(), payload.note.strip(),
+                 now, now, _actor(session)))
+            db.commit()
+        except sqlite3.IntegrityError as exc:
+            raise HTTPException(409, "この契約先にはすでに解約予定があります") from exc
+        item = _cancel_item(db, cursor.lastrowid)
+    return {"ok": True, "item": item}
+
+
+@app.post("/api/cancellations/{cancel_id}/status")
+def update_cancellation(cancel_id: int, payload: CancellationStatusIn, request: Request) -> dict:
+    _require(request, write=True)
+    with closing(connect()) as db:
+        row = db.execute("SELECT tenant_id FROM cancellations WHERE id=?", (cancel_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "解約予定が見つかりません")
+        if payload.status == "scheduled":
+            other = db.execute(
+                "SELECT 1 FROM cancellations WHERE tenant_id=? AND status='scheduled' AND id<>?",
+                (row["tenant_id"], cancel_id)).fetchone()
+            if other:
+                raise HTTPException(409, "この契約先にはすでに解約予定があります")
+        db.execute("UPDATE cancellations SET status=?, updated_at=? WHERE id=?",
+                   (payload.status, _now(), cancel_id))
+        db.commit()
+        item = _cancel_item(db, cancel_id)
+    return {"ok": True, "item": item}
+
+
+@app.delete("/api/cancellations/{cancel_id}")
+def delete_cancellation(cancel_id: int, request: Request) -> dict:
+    _require(request, write=True)
+    with closing(connect()) as db:
+        cursor = db.execute("DELETE FROM cancellations WHERE id=?", (cancel_id,))
+        db.commit()
+    if not cursor.rowcount:
+        raise HTTPException(404, "解約予定が見つかりません")
+    return {"ok": True}
+
+
+@app.post("/api/tenants/{tenant_id}/notes")
+def add_tenant_note(tenant_id: int, payload: NoteIn, request: Request) -> dict:
+    session = _require(request, write=True)
+    body = payload.body.strip()
+    if not body:
+        raise HTTPException(422, "メモを入力してください")
+    with closing(connect()) as db:
+        if not db.execute("SELECT 1 FROM tenants WHERE tenant_id=?", (tenant_id,)).fetchone():
+            raise HTTPException(404, "契約先が見つかりません")
+        cursor = db.execute(
+            "INSERT INTO tenant_notes (tenant_id, body, created_at, created_by) VALUES (?,?,?,?)",
+            (tenant_id, body, _now(), _actor(session)))
+        db.commit()
+        item = dict(db.execute("SELECT * FROM tenant_notes WHERE id=?", (cursor.lastrowid,)).fetchone())
+    return {"ok": True, "item": item}
+
+
+@app.delete("/api/tenants/{tenant_id}/notes/{note_id}")
+def delete_tenant_note(tenant_id: int, note_id: int, request: Request) -> dict:
+    _require(request, write=True)
+    with closing(connect()) as db:
+        cursor = db.execute("DELETE FROM tenant_notes WHERE id=? AND tenant_id=?", (note_id, tenant_id))
+        db.commit()
+    if not cursor.rowcount:
+        raise HTTPException(404, "メモが見つかりません")
+    return {"ok": True}
 
 
 # ---------------------------------------------------------------------------

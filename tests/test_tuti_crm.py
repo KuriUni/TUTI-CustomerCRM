@@ -198,7 +198,8 @@ class AdminSyncTests(unittest.TestCase):
         os.environ["TUTI_ADMIN_SESSION"] = TOKEN
         os.environ["TUTI_ADMIN_BASE"] = "https://2415.jp"
         with main.closing(main.connect()) as db:
-            for table in ("tenants", "licenses", "invoices", "sync_state", "sync_digest", "admin_auth"):
+            for table in ("tenants", "licenses", "invoices", "cancellations", "tenant_notes",
+                          "sync_state", "sync_digest", "admin_auth"):
                 db.execute(f"DELETE FROM {table}")
             db.commit()
         original = admin_api._post
@@ -316,6 +317,77 @@ class AdminSyncTests(unittest.TestCase):
         self.assertNotIn("INV-2026-0014", body)
         self.assertIn("-overdue", urllib.parse.unquote(exported.headers["content-disposition"]))
 
+    def test_cancellations_can_be_planned_completed_and_withdrawn(self):
+        main.sync(_Request())
+        with self.assertRaises(main.HTTPException) as invalid_date:
+            main.create_cancellation(
+                main.CancellationIn(tenant_id=12, effective_date="2026-13-01"), _Request())
+        self.assertEqual(invalid_date.exception.status_code, 422)
+        today = crm_time.today_jst()
+        created = main.create_cancellation(
+            main.CancellationIn(tenant_id=12, effective_date=today.isoformat(),
+                                reason="更新を見送り", note="担当者に確認済み"), _Request())
+        cancel_id = created["item"]["id"]
+        self.assertEqual(created["item"]["status"], "scheduled")
+        self.assertEqual(created["item"]["tenant_name"], "みなと商事")
+        self.assertEqual(created["item"]["created_by"], "管理者")
+
+        listing = main.cancellations(_Request())
+        self.assertEqual(listing["summary"]["scheduled"], 1)
+        self.assertEqual(listing["items"][0]["effective_date"], today.isoformat())
+        filtered = main.cancellations(_Request(), status="done")
+        self.assertEqual(filtered["items"], [])
+        self.assertEqual(filtered["summary"]["scheduled"], 1)
+        with self.assertRaises(main.HTTPException) as duplicate:
+            main.create_cancellation(
+                main.CancellationIn(tenant_id=12, effective_date=today.isoformat()), _Request())
+        self.assertEqual(duplicate.exception.status_code, 409)
+
+        detail = main.tenant_detail(12, _Request())
+        self.assertEqual(detail["open_cancellation"]["id"], cancel_id)
+        rows = {row["tenant_id"]: row for row in main.tenants(_Request())["items"]}
+        self.assertEqual(rows[12]["cancel_date"], today.isoformat())
+        self.assertEqual(main.dashboard(_Request())["cancellations"]["scheduled"], 1)
+        self.assertEqual(main.dashboard(_Request())["cancellations"]["next"], today.isoformat())
+
+        done = main.update_cancellation(cancel_id, main.CancellationStatusIn(status="done"), _Request())
+        self.assertEqual(done["item"]["status"], "done")
+        self.assertEqual(main.cancellations(_Request())["summary"]["done_this_month"], 1)
+        self.assertEqual(main.tenant_detail(12, _Request())["open_cancellation"], None)
+
+        past = (today - timedelta(days=1)).isoformat()
+        second = main.create_cancellation(
+            main.CancellationIn(tenant_id=12, effective_date=past, reason="解約撤回の確認"), _Request())
+        self.assertTrue(main.cancellations(_Request(), tenant_id=12)["items"][0]["due"])
+        main.update_cancellation(second["item"]["id"], main.CancellationStatusIn(status="withdrawn"), _Request())
+        self.assertEqual(main.cancellations(_Request(), status="withdrawn")["summary"]["withdrawn"], 1)
+        main.delete_cancellation(second["item"]["id"], _Request())
+        self.assertEqual(main.cancellations(_Request(), status="withdrawn")["items"], [])
+        with self.assertRaises(main.HTTPException) as missing:
+            main.delete_cancellation(second["item"]["id"], _Request())
+        self.assertEqual(missing.exception.status_code, 404)
+
+    def test_notes_are_scoped_to_the_tenant(self):
+        main.sync(_Request())
+        note = main.add_tenant_note(12, main.NoteIn(body="  電話で利用状況を確認  "), _Request())
+        self.assertEqual(note["item"]["body"], "電話で利用状況を確認")
+        self.assertEqual(note["item"]["created_by"], "管理者")
+        self.assertEqual([row["body"] for row in main.tenant_detail(12, _Request())["notes"]],
+                         ["電話で利用状況を確認"])
+        self.assertEqual(main.tenant_detail(13, _Request())["notes"], [])
+        with self.assertRaises(main.HTTPException) as blank:
+            main.add_tenant_note(12, main.NoteIn(body="   "), _Request())
+        self.assertEqual(blank.exception.status_code, 422)
+        with self.assertRaises(main.HTTPException) as missing:
+            main.add_tenant_note(999, main.NoteIn(body="unknown tenant"), _Request())
+        self.assertEqual(missing.exception.status_code, 404)
+        with self.assertRaises(main.HTTPException) as wrong_tenant:
+            main.delete_tenant_note(13, note["item"]["id"], _Request())
+        self.assertEqual(wrong_tenant.exception.status_code, 404)
+        self.assertEqual(len(main.tenant_detail(12, _Request())["notes"]), 1)
+        main.delete_tenant_note(12, note["item"]["id"], _Request())
+        self.assertEqual(main.tenant_detail(12, _Request())["notes"], [])
+
     def test_expired_admin_session_is_reported(self):
         _Handler.unauthorized = True
         result = main.sync(_Request())
@@ -330,6 +402,14 @@ class AdminSyncTests(unittest.TestCase):
         with self.assertRaises(main.HTTPException) as ctx:
             main.sync(_Request(csrf="wrong"))
         self.assertEqual(ctx.exception.status_code, 403)
+        with self.assertRaises(main.HTTPException) as cancel:
+            main.create_cancellation(
+                main.CancellationIn(tenant_id=12, effective_date=crm_time.today_jst().isoformat()),
+                _Request(csrf="wrong"))
+        self.assertEqual(cancel.exception.status_code, 403)
+        with self.assertRaises(main.HTTPException) as note:
+            main.add_tenant_note(12, main.NoteIn(body="csrf"), _Request(csrf="wrong"))
+        self.assertEqual(note.exception.status_code, 403)
 
     def test_session_is_required(self):
         class Anonymous:

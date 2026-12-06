@@ -13,6 +13,8 @@
   const STATE_CLASS = { active: 'rank-S', paused: 'rank-C', expired: 'rank-C', expiring: 'rank-B', revoked: 'rank-C' };
   const INVOICE_LABELS = { draft: '下書き', issued: '発行済み', paid: '入金済み', void: '無効' };
   const INVOICE_CLASS = { draft: 'rank-C', issued: 'rank-B', paid: 'rank-S', void: 'rank-C' };
+  const CANCEL_LABELS = { scheduled: '解約予定', done: '解約済み', withdrawn: '撤回' };
+  const CANCEL_CLASS = { scheduled: 'rank-B', done: 'rank-C', withdrawn: 'rank-C' };
   const STRIPE_LABELS = { creating: '作成中', open: '未払い', completed: '決済済み', failed: '失敗', expired: '期限切れ', skipped: '対象外' };
   const STRIPE_CLASS = { completed: 'rank-S', open: 'rank-B', creating: 'rank-B', failed: 'rank-C', expired: 'rank-C', skipped: 'rank-C' };
   const MISMATCH_LABELS = { paid_elsewhere: 'Stripeは決済済み / 請求書は未入金', unpaid_elsewhere: 'Stripeは未決済 / 請求書は入金済み' };
@@ -185,6 +187,25 @@
   function invoiceBadge(value) {
     return `<span class="badge ${INVOICE_CLASS[value] || 'rank-C'}">${esc(INVOICE_LABELS[value] || value || '—')}</span>`;
   }
+  function cancelBadge(row) {
+    const klass = CANCEL_CLASS[row.status] || 'rank-C';
+    const due = row.due || (row.status === 'scheduled' && daysUntil(row.effective_date) < 0);
+    return `<span class="badge ${klass}${due ? ' late' : ''}">${esc(CANCEL_LABELS[row.status] || row.status || '—')}</span>`;
+  }
+  function cancelNote(row) {
+    if (!row || row.status !== 'scheduled') return '';
+    const days = daysUntil(row.effective_date);
+    if (days === null) return '';
+    if (days < 0) return `${-days}日経過`;
+    if (days === 0) return '本日';
+    return `あと${days}日`;
+  }
+  function dateInputValue(offsetDays = 0) {
+    const stamp = new Date(Date.now() + offsetDays * 86400000);
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: JST, year: 'numeric', month: '2-digit', day: '2-digit'
+    }).format(stamp);
+  }
   function tenantStatusBadge(value) {
     const klass = value === 'active' ? 'rank-S' : 'rank-C';
     const label = value === 'active' ? '有効' : value === 'suspended' ? '停止' : value || '—';
@@ -237,10 +258,10 @@
     $('view').addEventListener('submit', onViewSubmit);
   }
 
-  const SHORTCUT_ROUTES = { d: '/dashboard', t: '/tenants', l: '/licenses', b: '/billing', c: '/connection' };
+  const SHORTCUT_ROUTES = { d: '/dashboard', t: '/tenants', l: '/licenses', b: '/billing', x: '/cancellations', c: '/connection' };
   const HELP_ROWS = [
     ['Ctrl / ⌘ + K', '検索ボックスへ移動'],
-    ['g → d / t / l / b / c', 'ダッシュボード / 契約先 / ライセンス / 請求 / 接続'],
+    ['g → d / t / l / b / x / c', 'ダッシュボード / 契約先 / ライセンス / 請求 / 解約 / 接続'],
     ['/', '検索ボックスへ移動'],
     ['s', '今すぐ同期'],
     ['r', 'この画面を再読み込み'],
@@ -377,6 +398,7 @@
       else if (/^\/tenants\/\d+$/.test(path)) await renderTenantDetail(Number(path.split('/')[2]), token);
       else if (path === '/licenses') await renderLicenses(params, token);
       else if (path === '/billing') await renderBilling(params, token);
+      else if (path === '/cancellations') await renderCancellations(params, token);
       else if (path === '/connection') await renderConnection(token);
       else setView(emptyState('ページが見つかりません', 'サイドバーから画面を選び直してください。'));
     } catch (error) {
@@ -485,9 +507,10 @@
     const k = data.kpis;
     const stripe = data.stripe || { counts: {}, failures: [], pending: [], stuck: [], success_rate: 0,
       tracked: 0, pending_links: 0, failed_events: 0, checked_at: '', configured: false };
+    const cancel = data.cancellations || { scheduled: 0, done: 0, next: '' };
     const tenantRows = data.tenants.length ? data.tenants.map(row => `
       <tr>
-        <td><a class="inline-link" href="#/tenants/${row.tenant_id}">${esc(row.name)}</a><div class="table-sub">${esc(row.slug)}</div></td>
+        <td><a class="inline-link" href="#/tenants/${row.tenant_id}">${esc(row.name)}</a><div class="table-sub">${esc(row.slug)}${row.cancel_date ? ` · 解約予定 ${esc(formatDate(row.cancel_date))}` : ''}</div></td>
         <td>${numberFormat.format(row.active_licenses)} / ${numberFormat.format(row.licenses)}</td>
         <td>${row.expiring_licenses ? `<span class="badge rank-B">${row.expiring_licenses}件</span>` : '—'}</td>
         <td>${row.unpaid_count ? `${row.unpaid_count}件 / ${yen(row.unpaid_amount)}` : '—'}</td>
@@ -523,6 +546,7 @@
         <article class="metric ${k.unpaid_count ? 'alert' : ''}"><span class="metric-label">${icon('invoice')}未払い請求</span><strong>${numberFormat.format(k.unpaid_count)}<small>件</small></strong><p class="metric-note">${yen(k.unpaid_amount)}</p></article>
         <article class="metric ${k.overdue_count ? 'alert' : ''}"><span class="metric-label">${icon('clock')}支払期限超過</span><strong>${numberFormat.format(k.overdue_count)}<small>件</small></strong><p class="metric-note">${yen(k.overdue_amount)} / 未払いのうち</p></article>
         <article class="metric ${stripe.failed_events || stripe.counts.failed ? 'alert' : ''}"><span class="metric-label">${icon('card')}Stripe決済</span><strong>${numberFormat.format(stripe.success_rate)}<small>%</small></strong><p class="metric-note">決済済み ${numberFormat.format(stripe.counts.completed)} / 追跡 ${numberFormat.format(stripe.tracked)} 件</p></article>
+        <article class="metric ${cancel.scheduled ? 'alert' : ''}"><span class="metric-label">${icon('clock')}解約予定</span><strong>${numberFormat.format(cancel.scheduled)}<small>件</small></strong><p class="metric-note">${cancel.next ? `次回 ${esc(formatDate(cancel.next))}` : '予定なし'}</p></article>
       </section>
       <div class="dash-grid">
         <div class="dash-stack">
@@ -571,7 +595,7 @@
     if (!params.get('q')) state.tenantOptions = data.items;
     const rows = data.items.map(row => `
       <tr>
-        <td><a class="inline-link" href="#/tenants/${row.tenant_id}">${esc(row.name)}</a><div class="table-sub">${esc(row.slug)} · #${row.tenant_id}${copyButton(row.slug, 'slug')}</div></td>
+        <td><a class="inline-link" href="#/tenants/${row.tenant_id}">${esc(row.name)}</a><div class="table-sub">${esc(row.slug)} · #${row.tenant_id}${copyButton(row.slug, 'slug')}${row.cancel_date ? ` · <span class="table-sub late">解約予定 ${esc(formatDate(row.cancel_date))}</span>` : ''}</div></td>
         <td>${tenantStatusBadge(row.status)}</td>
         <td>${esc(row.environment || '—')}</td>
         <td>${numberFormat.format(row.active_licenses)} / ${numberFormat.format(row.licenses)}</td>
@@ -605,6 +629,62 @@
         : emptyState('TUTIに接続していません', '管理者SSOでログインすると、契約先一覧を取得します。', '<a class="button primary" href="#/connection">接続する</a>'))}`);
   }
 
+  function cancellationCard(tenantId, cancellations) {
+    const open = cancellations.find(row => row.status === 'scheduled') || null;
+    const history = cancellations.filter(row => row.status !== 'scheduled');
+    const current = open ? `
+      <div class="cancel-current">
+        <div class="cancel-current-main">
+          ${cancelBadge(open)}
+          <strong>${esc(formatDate(open.effective_date))}</strong>
+          ${cancelNote(open) ? `<span class="table-sub ${daysUntil(open.effective_date) < 0 ? 'late' : ''}">${esc(cancelNote(open))}</span>` : ''}
+        </div>
+        ${open.reason ? `<p class="panel-note">理由: ${esc(open.reason)}</p>` : ''}
+        ${open.note ? `<p class="panel-note">${esc(open.note)}</p>` : ''}
+        <div class="form-actions">
+          <button class="button small" type="button" data-cancel-status="${open.id}" data-status="done">解約済みにする</button>
+          <button class="button quiet small" type="button" data-cancel-status="${open.id}" data-status="withdrawn">撤回</button>
+          <button class="button quiet small" type="button" data-cancel-delete="${open.id}">削除</button>
+        </div>
+      </div>` : `
+      <form class="form-grid" data-cancel-form data-tenant="${tenantId}">
+        <label class="field"><span>解約日</span><input type="date" name="effective_date" value="${dateInputValue(30)}" required></label>
+        <label class="field"><span>理由</span><input name="reason" maxlength="200" placeholder="例: 契約期間満了"></label>
+        <label class="field full"><span>メモ</span><textarea name="note" maxlength="2000" placeholder="解約の経緯・連絡先など"></textarea></label>
+        <div class="form-actions full"><button class="button" type="submit">解約予定を登録</button>
+          <span class="muted">TUTI側のライセンス停止・削除は管理画面で行ってください。</span></div>
+      </form>`;
+    const historyRows = history.map(row => `
+      <div class="cancel-history-row">
+        ${cancelBadge(row)}
+        <span>${esc(formatDate(row.effective_date))}</span>
+        <span class="muted">${esc(row.reason || '—')}</span>
+        ${!open && row.status === 'withdrawn' ? `<button class="icon-button" type="button" data-cancel-status="${row.id}" data-status="scheduled" title="解約予定に戻す" aria-label="解約予定に戻す">${icon('clock')}</button>` : ''}
+        <button class="icon-button" type="button" data-cancel-delete="${row.id}" title="削除" aria-label="削除">${icon('x')}</button>
+      </div>`).join('');
+    return `<section class="card detail-section">
+      <div class="section-head"><div><p class="eyebrow">CONTRACT</p><h2>解約</h2></div><a class="inline-link" href="#/cancellations">解約管理 →</a></div>
+      ${current}
+      ${historyRows ? `<div class="cancel-history"><p class="eyebrow">履歴</p>${historyRows}</div>` : ''}
+    </section>`;
+  }
+
+  function notesCard(tenantId, notes) {
+    const rows = notes.map(note => `
+      <li class="note-item">
+        <div class="note-meta"><strong>${esc(note.created_by || '管理者')}</strong><span>${stampCell(note.created_at)}</span></div>
+        <p>${esc(note.body)}</p>
+        <button class="icon-button note-delete" type="button" data-note-delete="${note.id}" data-tenant="${tenantId}" title="メモを削除" aria-label="メモを削除">${icon('x')}</button>
+      </li>`).join('');
+    return `<section class="card detail-section note-card">
+      <div class="section-head"><div><p class="eyebrow">NOTES</p><h2>対応メモ <span class="result-count">${notes.length}件</span></h2></div></div>
+      <form class="note-form" data-note-form data-tenant="${tenantId}">
+        <label class="field"><span>メモ</span><textarea name="body" maxlength="2000" required placeholder="連絡内容・商談の経過・次回の対応など"></textarea></label>
+        <div class="form-actions"><button class="button" type="submit">メモを追加</button></div>
+      </form>
+      ${rows ? `<ul class="note-list">${rows}</ul>` : '<p class="panel-note">まだメモはありません。</p>'}
+    </section>`;
+  }
   async function renderTenantDetail(tenantId, token) {
     const data = await api(`/api/tenants/${tenantId}`);
     if (token !== state.routeToken) return;
@@ -665,6 +745,8 @@
         <article class="metric ${summary.unpaid_count ? 'alert' : ''}"><span class="metric-label">${icon('invoice')}未払い</span><strong>${numberFormat.format(summary.unpaid_count)}<small>件</small></strong><p class="metric-note">${yen(summary.unpaid_amount)}${summary.overdue_count ? ` · 期限超過 ${numberFormat.format(summary.overdue_count)}件` : ''}</p></article>
         <article class="metric"><span class="metric-label">${icon('chart')}入金済み</span><strong>${yen(summary.paid_amount)}</strong><p class="metric-note">累計</p></article>
       </section>
+      ${cancellationCard(tenant.tenant_id, data.cancellations || [])}
+      ${notesCard(tenant.tenant_id, data.notes || [])}
       <section class="card detail-section">
         <div class="section-head"><div><p class="eyebrow">LICENSES</p><h2>ライセンス <span class="result-count">${data.licenses.length}件</span></h2></div></div>
         ${licenseRows ? `<div class="table-wrap"><table class="data"><thead><tr><th>ID</th><th>ラベル</th><th>状態</th><th>端末上限</th><th>接続中</th><th>有効期限</th><th>発行日</th></tr></thead><tbody>${licenseRows}</tbody></table></div>`
@@ -686,6 +768,70 @@
       </section>`);
   }
 
+  // ---------------------------------------------------------- cancellations
+  async function renderCancellations(params, token) {
+    const query = new URLSearchParams();
+    ['status', 'tenant_id'].forEach(key => { if (params.get(key)) query.set(key, params.get(key)); });
+    if (!state.tenantOptions.length) {
+      const tenants = await api('/api/tenants');
+      if (token !== state.routeToken) return;
+      state.tenantOptions = tenants.items;
+    }
+    const data = await api(`/api/cancellations?${query.toString()}`);
+    if (token !== state.routeToken) return;
+    const summary = data.summary;
+    const rows = data.items.map(row => {
+      const note = cancelNote(row);
+      const actions = row.status === 'scheduled'
+        ? `<button class="button small" type="button" data-cancel-status="${row.id}" data-status="done">解約済み</button>
+           <button class="button quiet small" type="button" data-cancel-status="${row.id}" data-status="withdrawn">撤回</button>`
+        : `${row.status === 'withdrawn' && !summary.scheduled ? `<button class="button quiet small" type="button" data-cancel-status="${row.id}" data-status="scheduled">予定に戻す</button>` : ''}`;
+      return `<tr>
+        <td><a class="inline-link" href="#/tenants/${row.tenant_id}">${esc(row.tenant_name || `#${row.tenant_id}`)}</a>
+          <div class="table-sub">#${row.tenant_id}${row.tenant_slug ? ` · ${esc(row.tenant_slug)}` : ''}</div></td>
+        <td>${esc(formatDate(row.effective_date))}
+          ${note ? `<div class="table-sub ${row.due ? 'late' : ''}">${esc(note)}</div>` : ''}</td>
+        <td>${cancelBadge(row)}</td>
+        <td>${esc(row.reason || '—')}</td>
+        <td class="memo-cell">${esc(row.note || '—')}</td>
+        <td>${stampCell(row.created_at)}<div class="table-sub">${esc(row.created_by || '—')}</div></td>
+        <td><div class="row-actions">${actions}
+          <button class="icon-button" type="button" data-cancel-delete="${row.id}" title="削除" aria-label="削除">${icon('x')}</button>
+        </div></td>
+      </tr>`;
+    }).join('');
+    setView(`
+      ${pageHead('CANCELLATIONS', '解約管理', '解約予定と履歴をCRMに記録します。TUTI側の契約操作は管理画面で行ってください。',
+        copyLinkButton('この条件のリンク'))}
+      ${connectedBanner()}
+      <section class="metrics">
+        <article class="metric ${summary.scheduled ? 'alert' : ''}"><span class="metric-label">${icon('clock')}解約予定</span><strong>${numberFormat.format(summary.scheduled)}<small>件</small></strong><p class="metric-note">これから解約する契約</p></article>
+        <article class="metric"><span class="metric-label">${icon('x')}今月の解約</span><strong>${numberFormat.format(summary.done_this_month)}<small>件</small></strong><p class="metric-note">解約日が今月</p></article>
+        <article class="metric"><span class="metric-label">${icon('building')}累計解約</span><strong>${numberFormat.format(summary.done)}<small>件</small></strong><p class="metric-note">解約済みの記録</p></article>
+        <article class="metric"><span class="metric-label">${icon('arrowLeft')}撤回</span><strong>${numberFormat.format(summary.withdrawn)}<small>件</small></strong><p class="metric-note">解約をやめた記録</p></article>
+      </section>
+      <section class="card detail-section">
+        <form class="toolbar" data-filter="cancellations"><div class="toolbar-left">
+          <select class="select" name="status" aria-label="状態">
+            <option value="">すべての状態</option>
+            ${Object.entries(CANCEL_LABELS).map(([value, label]) =>
+              `<option value="${value}" ${(params.get('status') || '') === value ? 'selected' : ''}>${esc(label)}</option>`).join('')}
+          </select>
+          <select class="select" name="tenant_id" aria-label="契約先">
+            <option value="">すべての契約先</option>
+            ${state.tenantOptions.map(row => `<option value="${row.tenant_id}" ${String(params.get('tenant_id')) === String(row.tenant_id) ? 'selected' : ''}>${esc(row.name)}</option>`).join('')}
+          </select>
+          <button class="button" type="submit">絞り込む</button>
+          <a class="button quiet" href="#/cancellations">解除</a>
+        </div></form>
+        ${rows ? `<div class="table-wrap"><table class="data"><thead><tr>
+            <th>契約先</th><th>解約日</th><th>状態</th><th>理由</th><th>メモ</th><th>登録</th><th></th>
+          </tr></thead><tbody>${rows}</tbody></table></div>`
+          : `<div class="empty-state compact"><div class="empty-icon">${icon('clock')}</div>
+             <h3>解約の記録はありません</h3><p>契約先の詳細画面から解約予定を登録できます。</p>
+             <a class="button" href="#/tenants">契約先を見る</a></div>`}
+      </section>`);
+  }
   // -------------------------------------------------------------- licenses
   async function renderLicenses(params, token) {
     const query = new URLSearchParams();
@@ -1225,6 +1371,36 @@
       showPayments(paymentsButton.dataset.payments, false).finally(() => { paymentsButton.disabled = false; });
       return;
     }
+    const cancelStatus = event.target.closest('[data-cancel-status]');
+    if (cancelStatus) {
+      const status = cancelStatus.dataset.status;
+      cancelStatus.disabled = true;
+      api(`/api/cancellations/${cancelStatus.dataset.cancelStatus}/status`, {
+        method: 'POST', body: JSON.stringify({ status })
+      }).then(() => {
+        toast(status === 'done' ? '解約済みにしました' : status === 'withdrawn' ? '解約を撤回しました' : '解約予定に戻しました');
+        route();
+      }).catch(error => { toast(error.message, true); cancelStatus.disabled = false; });
+      return;
+    }
+    const cancelDelete = event.target.closest('[data-cancel-delete]');
+    if (cancelDelete) {
+      if (!confirm('この解約記録を削除しますか？')) return;
+      cancelDelete.disabled = true;
+      api(`/api/cancellations/${cancelDelete.dataset.cancelDelete}`, { method: 'DELETE' })
+        .then(() => { toast('解約記録を削除しました'); route(); })
+        .catch(error => { toast(error.message, true); cancelDelete.disabled = false; });
+      return;
+    }
+    const noteDelete = event.target.closest('[data-note-delete]');
+    if (noteDelete) {
+      if (!confirm('このメモを削除しますか？')) return;
+      noteDelete.disabled = true;
+      api(`/api/tenants/${noteDelete.dataset.tenant}/notes/${noteDelete.dataset.noteDelete}`, { method: 'DELETE' })
+        .then(() => { toast('メモを削除しました'); route(); })
+        .catch(error => { toast(error.message, true); noteDelete.disabled = false; });
+      return;
+    }
     const button = event.target.closest('[data-action]');
     if (!button) return;
     const action = button.dataset.action;
@@ -1275,6 +1451,34 @@
   }
 
   function onViewSubmit(event) {
+    const cancelForm = event.target.closest('form[data-cancel-form]');
+    if (cancelForm) {
+      event.preventDefault();
+      const data = new FormData(cancelForm);
+      const submit = cancelForm.querySelector('button[type="submit"]');
+      submit.disabled = true;
+      api('/api/cancellations', { method: 'POST', body: JSON.stringify({
+        tenant_id: Number(cancelForm.dataset.tenant),
+        effective_date: String(data.get('effective_date') || '').trim(),
+        reason: String(data.get('reason') || '').trim(),
+        note: String(data.get('note') || '').trim()
+      }) }).then(() => { toast('解約予定を登録しました'); route(); })
+        .catch(error => { toast(error.message, true); submit.disabled = false; });
+      return;
+    }
+    const noteForm = event.target.closest('form[data-note-form]');
+    if (noteForm) {
+      event.preventDefault();
+      const body = String(new FormData(noteForm).get('body') || '').trim();
+      if (!body) { toast('メモを入力してください', true); return; }
+      const submit = noteForm.querySelector('button[type="submit"]');
+      submit.disabled = true;
+      api(`/api/tenants/${noteForm.dataset.tenant}/notes`, {
+        method: 'POST', body: JSON.stringify({ body })
+      }).then(() => { toast('メモを追加しました'); route(); })
+        .catch(error => { toast(error.message, true); submit.disabled = false; });
+      return;
+    }
     const form = event.target.closest('form[data-filter]');
     if (!form) return;
     event.preventDefault();
