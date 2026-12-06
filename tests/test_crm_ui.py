@@ -8,6 +8,7 @@ Runs headless Chromium/Edge against a real uvicorn process with a throwaway
 database, so it exercises the same static assets that ship. Skips when no
 browser binary is installed (CI) or when ``CRM_UI_E2E=0``.
 """
+import contextlib
 import inspect
 import json
 import os
@@ -80,7 +81,7 @@ SEED = {
 
 
 def seed_database(path):
-    with sqlite3.connect(path) as db:
+    with contextlib.closing(sqlite3.connect(path)) as db:
         db.executemany("INSERT OR REPLACE INTO tenants (tenant_id,name,slug,status,environment,plan_code,fetched_at) "
                        "VALUES (?,?,?,?,?,?,'2026-11-15T07:40:00Z')", SEED["tenants"])
         db.executemany("INSERT OR REPLACE INTO licenses (license_id,tenant_id,label,state,active,max_devices,"
@@ -298,7 +299,7 @@ class CrmBrowserTests(unittest.TestCase):
         self._wait("document.querySelectorAll('table.data tbody tr').length >= 4")
         rows = self._evaluate("""(() => Object.fromEntries(Array.from(
             document.querySelectorAll('table.data tbody tr')).map(row => [
-              row.children[1].textContent.trim(), row.children[6].textContent.trim()])))()""")
+              row.children[1].textContent.trim(), row.children[6].firstChild.textContent.trim()])))()""")
         # 2026-11-30T20:00Z is 2026-12-01 05:00 JST.
         self.assertEqual(rows["#1044"], "2026/12/01")
         self.assertEqual(rows["#1043"], "2026/12/01")
@@ -348,9 +349,28 @@ class CrmBrowserTests(unittest.TestCase):
         href = self._evaluate("""document.querySelector('a[href^="/api/export/invoices.csv"]')?.getAttribute('href')""")
         self.assertIn("stripe=open", href)
         row = self._evaluate("""(() => { const cells = document.querySelector('table.data tbody tr').children;
-            return {number: cells[1].textContent.trim(), due: cells[6].textContent.trim()}; })()""")
+            return {number: cells[1].textContent.trim(), due: cells[6].firstChild.textContent.trim()}; })()""")
         self.assertEqual(row["number"], "INV-2026-0011")
         self.assertEqual(row["due"], "2026/11/30")
+
+    def test_billing_overdue_filter_explains_the_late_invoices(self):
+        self._goto("/login")
+        self._login()
+        self._goto("/#/billing?overdue=1")
+        self._wait("document.querySelectorAll('table.data tbody tr').length === 2")
+        rows = self._evaluate("""(() => Array.from(document.querySelectorAll('table.data tbody tr')).map(row => ({
+            number: row.children[1].textContent.trim(),
+            late: row.querySelector('.badge.late')?.textContent.trim() || '',
+            note: row.querySelector('td .table-sub.late')?.textContent.trim() || ''
+          })))()""")
+        self.assertEqual([row["number"] for row in rows], ["INV-2026-0015", "INV-2026-0011"])
+        for row in rows:
+            self.assertEqual(row["late"], "期限超過")
+            self.assertRegex(row["note"], r"^支払期限を\d+日超過$")
+        self.assertTrue(self._evaluate("document.querySelector('input[name=overdue]')?.checked"))
+        self.assertEqual(self._evaluate("document.querySelector('select[name=tenant_id]').options.length"), 3)
+        href = self._evaluate("""document.querySelector('a[href^="/api/export/invoices.csv"]')?.getAttribute('href')""")
+        self.assertIn("overdue=1", href)
 
     def test_console_stays_clean(self):
         self._goto("/login")

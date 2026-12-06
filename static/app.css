@@ -366,6 +366,8 @@ progress.meter.small { height: 5px; }
   font-size: 11px;
 }
 .select:focus { border-color: #aebeff; outline: 0; box-shadow: 0 0 0 3px rgba(47, 85, 212, 0.08); }
+.check { display: inline-flex; align-items: center; gap: 5px; color: var(--ink-soft); font-size: 11px; font-weight: 700; white-space: nowrap; }
+.check input { margin: 0; accent-color: var(--brand); }
 .filter-count { color: var(--muted); font-size: 11px; }
 .result-count { color: var(--muted); font-size: 11px; }
 
@@ -390,6 +392,8 @@ table.data tbody tr:hover { background: #fbfcff; }
 .chart-wrap { overflow-x: auto; }
 .line-chart { display: block; width: 100%; height: auto; min-width: 420px; }
 .table-sub { margin-top: 3px; color: var(--muted); font-size: 10px; }
+.table-sub.late { color: var(--danger); font-weight: 700; }
+.badge.late { color: #a12626; background: var(--danger-soft); }
 .cell-actions { text-align: right; white-space: nowrap; }
 .cell-actions .icon-button { width: 28px; height: 28px; }
 .cell-main { display: flex; align-items: center; gap: 10px; min-width: 180px; }

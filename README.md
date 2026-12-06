@@ -9,10 +9,10 @@ TUTI の管理者コンソールです。**管理者SSOで1回ログイン**す�
 ## 画面
 
 - **全体検索（Ctrl/⌘+K）**: ヘッダーの検索欄が契約先・ライセンス・請求書を横断して候補を表示（`↑` `↓` で選択、`Enter` で開く）。ID・請求番号は完全一致を先頭に並べます
-- **ダッシュボード**: 契約先数、有効ライセンス、期限切れ、未払い請求、契約先別サマリ、**期限間近・期限切れライセンス**、最近の請求書、接続状態、**前回同期からの変化（新規／状態変化／消滅）**
-- **契約先**: TUTIのテナント一覧（状態・環境・ライセンス数・期限間近・未払い）、**列ヘッダーのクリックで並び替え**、契約先ごとの詳細（**利用料の推移グラフ**と月別の請求ロールアップ、ライセンスCSV・請求CSV）
-- **ライセンス**: 全テナント横断の検索（ID・ラベル・契約先）、状態・契約先で絞り込み、**列ヘッダーのクリックで昇順／降順を切替**、**30日以内/期限切れのクイック絞り込み**、**いま表示している条件のままCSV出力**
-- **請求**: 全テナントの請求書（下書き／発行済み／入金済み／無効）、検索・絞り込み、**列ヘッダーのクリックで並び替え**、条件付きCSV出力
+- **ダッシュボード**: 契約先数、有効ライセンス、期限切れ、未払い請求、**支払期限超過**、契約先別サマリ、**期限間近・期限切れライセンス（残り日数付き）**、最近の請求書、接続状態、**前回同期からの変化（新規／状態変化／消滅）**
+- **契約先**: TUTIのテナント一覧（状態・環境・ライセンス数・期限間近・未払い）、**列ヘッダーのクリックで並び替え**、契約先ごとの詳細（**利用料の推移グラフ**と月別の請求ロールアップ、**期限超過の内訳**、ライセンスCSV・請求CSV）
+- **ライセンス**: 全テナント横断の検索（ID・ラベル・契約先）、状態・契約先で絞り込み、**列ヘッダーのクリックで昇順／降順を切替**、**期限間近（`CRM_EXPIRY_WARN_DAYS` 日以内）/期限切れのクイック絞り込み**、**残り日数の表示**、**いま表示している条件のままCSV出力**
+- **請求**: 全テナントの請求書（下書き／発行済み／入金済み／無効）、検索・契約先・**支払期限超過**での絞り込み、**期限超過バッジと超過日数**、**列ヘッダーのクリックで並び替え**、条件付きCSV出力
 - **コピー**: ライセンスID・請求番号・テナントslugの横のアイコンで値をコピー、`リンクをコピー` でいまの検索条件のURLを共有
 - **Stripe決済**: 決済ステータス列（決済済み／未払い／作成中／失敗／期限切れ）と絞り込み、**請求書ごとの決済履歴モーダル**（試行ごとの状態・金額・失敗理由を日本語表示、Stripeダッシュボードへのリンク）、**Stripeと請求書の状態差異の検出**（Stripeは決済済みなのに請求書が未入金＝Webhook未処理 など）、**未払いの決済状態を最大20件まで一括再取得**
 - **本番ノード**: ダッシュボードに `2415.jp` / `backup.2415.jp` の `/license/ha/health.php` の応答とレイテンシを表示（30秒キャッシュ、`再チェック` で即時更新）
@@ -72,7 +72,7 @@ CRM は**読み取り専用**です。本番の課金API（`ha/api-billing-admin
 | `TUTI_ADMIN_BASE` | `https://2415.jp` | 管理APIのベースURL |
 | `TUTI_ADMIN_SESSION` | 未設定 | 管理者セッションを直接渡す開発・自動化用。設定時はSSOログイン無効 |
 | `CRM_PRODUCTION_NODES` | `https://2415.jp/license,https://backup.2415.jp/license` | 監視する本番ノード（カンマ区切り・httpsのみ）。CRM は `/ha/health.php` だけを取得します |
-| `CRM_EXPIRY_WARN_DAYS` | `30` | 期限間近とみなす日数（1〜365） |
+| `CRM_EXPIRY_WARN_DAYS` | `30` | 期限間近とみなす日数（1〜365）。ライセンス一覧・ダッシュボード・期限通知で共通 |
 | `CRM_ALERT_SLACK_WEBHOOK` | 未設定 | Slack Incoming Webhook URL。設定すると Slack 通知が有効 |
 | `CRM_ALERT_EMAIL_TO` | 未設定 | メール通知の宛先（カンマ区切り） |
 | `CRM_SMTP_HOST` / `CRM_SMTP_PORT` | 未設定 / `587` | SMTP サーバー。`CRM_ALERT_EMAIL_TO` と併せて設定 |
@@ -110,6 +110,7 @@ CRM は**読み取り専用**です。本番の課金API（`ha/api-billing-admin
 
 管理APIとStripeはUTCを返し、CRM自身の記録もUTCで保存します（`crm_time.now_utc()`、`...Z` 付き）。
 画面はすべて日本時間（JST）で表示し、正確な分が要る箇所はツールチップにUTCを出します。
+期限間近・期限切れ・支払期限超過はJSTの暦日で判定し、期限通知メールと同じ基準に揃えます（ライセンス状態は次回同期時に更新）。
 旧版はホストのローカル時刻で保存していたため、起動時に一度だけ
 `main._migrate_local_timestamps()` がローカル時刻の行をUTCへ読み替えます（`schema_meta.timestamps_utc` で
 二重実行を防止）。`crm_time.py` 以外で `datetime.now()` や `date.today()` を書くとテストが落ちます。
@@ -123,11 +124,11 @@ CRM は**読み取り専用**です。本番の課金API（`ha/api-billing-admin
 - `GET /api/dashboard`
 - `GET /api/tenants` / `GET /api/tenants/{id}`
 - `GET /api/licenses`（`q`, `state`, `tenant_id`, `page`, `limit`, `sort`）
-- `GET /api/invoices`（`q`, `status`, `tenant_id`, `page`, `limit`, `sort`, `stripe`）
+- `GET /api/invoices`（`q`, `status`, `tenant_id`, `page`, `limit`, `sort`, `stripe`, `overdue`。`overdue=1` は発行済みかつ支払期限超過）
 - `GET /api/search`（`q`, `limit`。契約先・ライセンス・請求書を横断）
 - `GET /api/invoices/{id}/payments` / `POST /api/stripe/refresh`（読み取りのみ・最大20件）
 - `GET /api/export/licenses.csv`（`q`, `state`, `tenant_id`）
-- `GET /api/export/invoices.csv`（`q`, `status`, `tenant_id`, `stripe`。決済状態・失敗理由・更新時刻も出力）
+- `GET /api/export/invoices.csv`（`q`, `status`, `tenant_id`, `stripe`, `overdue`。決済状態・失敗理由・更新時刻も出力）
 - `GET /api/notifications` / `POST /api/notifications/test`
 - `GET /api/production/health`（本番ノードの応答・レイテンシ、30秒キャッシュ）
 

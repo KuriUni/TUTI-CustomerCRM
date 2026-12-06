@@ -24,7 +24,6 @@ import threading
 import time
 import urllib.parse
 from contextlib import closing
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -470,24 +469,29 @@ def _int_value(value, default: int = 0) -> int:
         return default
 
 
-def _license_state(row: dict) -> str:
+def _warn_days() -> int:
+    """The operator's expiry window, shared with the notification e-mail."""
+    return notify.settings()["warn_days"]
+
+
+def _license_state(row: dict, warn_days: Optional[int] = None) -> str:
+    """Classify a licence on the operator's calendar (JST).
+
+    "expires_at" is UTC, but "expires today" means today in JST. The list and
+    the alert e-mail use the same CRM_EXPIRY_WARN_DAYS window, so a licence
+    never shows as 期限間近 in one place and 有効 in the other.
+    """
     if row.get("revoked_at"):
         return "revoked"
     if not row.get("active"):
         return "paused"
-    expires = str(row.get("expires_at") or "")
-    if expires:
-        try:
-            when = datetime.strptime(expires[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
-        except ValueError:
-            when = None
-        if when is not None:
-            now = datetime.now(timezone.utc)
-            if when <= now:
-                return "expired"
-            if (when - now).days <= 30:
-                return "expiring"
-    return "active"
+    remaining = crm_time.days_until(str(row.get("expires_at") or ""))
+    if remaining is None:
+        return "active"
+    if remaining < 0:
+        return "expired"
+    window = _warn_days() if warn_days is None else warn_days
+    return "expiring" if remaining <= window else "active"
 
 
 @app.get("/api/connection")
@@ -899,6 +903,7 @@ def _tenant_rows(db: sqlite3.Connection, sort: str = "") -> list:
 @app.get("/api/dashboard")
 def dashboard(request: Request) -> dict:
     _require(request)
+    today = crm_time.today_jst().isoformat()
     with closing(connect()) as db:
         tenants = _tenant_rows(db)
         state = _sync_state(db)
@@ -910,9 +915,11 @@ def dashboard(request: Request) -> dict:
             (SELECT COUNT(*) FROM licenses WHERE state='expired') AS expired_licenses,
             (SELECT COUNT(*) FROM invoices WHERE status='issued') AS unpaid_count,
             (SELECT COALESCE(SUM(total_yen),0) FROM invoices WHERE status='issued') AS unpaid_amount,
+            (SELECT COUNT(*) FROM invoices WHERE status='issued' AND due_date<>'' AND due_date<?) AS overdue_count,
+            (SELECT COALESCE(SUM(total_yen),0) FROM invoices WHERE status='issued' AND due_date<>'' AND due_date<?) AS overdue_amount,
             (SELECT COALESCE(SUM(total_yen),0) FROM invoices WHERE status='paid') AS paid_amount,
             (SELECT COUNT(*) FROM invoices) AS invoices
-        """).fetchone()
+        """, (today, today)).fetchone()
         recent = [dict(row) for row in db.execute(
             "SELECT * FROM invoices ORDER BY billing_period DESC, invoice_id DESC LIMIT 6").fetchall()]
         top = [row for row in tenants if row["licenses"]][:8]
@@ -933,8 +940,11 @@ def dashboard(request: Request) -> dict:
             "invoices": counts["invoices"],
             "unpaid_count": counts["unpaid_count"],
             "unpaid_amount": counts["unpaid_amount"],
+            "overdue_count": counts["overdue_count"],
+            "overdue_amount": counts["overdue_amount"],
             "paid_amount": counts["paid_amount"],
         },
+        "warn_days": _warn_days(),
         "tenants": top,
         "recent_invoices": recent,
         "attention": attention,
@@ -998,6 +1008,7 @@ def search(request: Request, q: str = "", limit: int = 5) -> dict:
 @app.get("/api/tenants/{tenant_id}")
 def tenant_detail(tenant_id: int, request: Request) -> dict:
     _require(request)
+    today = crm_time.today_jst().isoformat()
     with closing(connect()) as db:
         tenant = db.execute("SELECT * FROM tenants WHERE tenant_id=?", (tenant_id,)).fetchone()
         if not tenant:
@@ -1016,9 +1027,13 @@ def tenant_detail(tenant_id: int, request: Request) -> dict:
         billing = db.execute("""
           SELECT COALESCE(SUM(CASE WHEN status='issued' THEN total_yen ELSE 0 END),0) AS unpaid_amount,
                  COUNT(CASE WHEN status='issued' THEN 1 END) AS unpaid_count,
+                 COALESCE(SUM(CASE WHEN status='issued' AND due_date<>'' AND due_date<?
+                               THEN 1 ELSE 0 END),0) AS overdue_count,
+                 COALESCE(SUM(CASE WHEN status='issued' AND due_date<>'' AND due_date<?
+                               THEN total_yen ELSE 0 END),0) AS overdue_amount,
                  COALESCE(SUM(CASE WHEN status='paid' THEN total_yen ELSE 0 END),0) AS paid_amount
           FROM invoices WHERE tenant_id=?
-        """, (tenant_id,)).fetchone()
+        """, (today, today, tenant_id)).fetchone()
         monthly = [dict(row) for row in db.execute("""
           SELECT billing_period, COUNT(*) AS count, COALESCE(SUM(total_yen),0) AS total,
                  COALESCE(SUM(CASE WHEN status='issued' THEN total_yen ELSE 0 END),0) AS unpaid,
@@ -1029,6 +1044,7 @@ def tenant_detail(tenant_id: int, request: Request) -> dict:
     return {
         "tenant": dict(tenant),
         "summary": {**dict(summary), **dict(billing)},
+        "warn_days": _warn_days(),
         "licenses": licenses,
         "invoices": invoices,
         "monthly": monthly,
@@ -1102,7 +1118,7 @@ def licenses(request: Request, q: str = "", state: str = "", tenant_id: int = 0,
             f"ORDER BY {LICENSE_SORTS.get(sort, LICENSE_SORTS[''])} LIMIT ? OFFSET ?",
             tuple(args) + (limit, offset)).fetchall()
     return {"items": [dict(row) for row in rows], "total": total, "page": max(1, page),
-            "limit": limit, "sort": sort if sort in LICENSE_SORTS else ""}
+            "limit": limit, "sort": sort if sort in LICENSE_SORTS else "", "warn_days": _warn_days()}
 
 
 STRIPE_FILTERS = {
@@ -1116,11 +1132,12 @@ STRIPE_FILTERS = {
 
 @app.get("/api/invoices")
 def invoices(request: Request, q: str = "", status: str = "", tenant_id: int = 0, page: int = 1,
-             limit: int = 50, sort: str = "", stripe: str = "") -> dict:
+             limit: int = 50, sort: str = "", stripe: str = "", overdue: int = 0) -> dict:
     _require(request)
     page = max(1, min(int(page or 1), 100_000))
     limit = max(1, min(int(limit or 50), 200))
     needle = (q or "").strip().lower()
+    today = crm_time.today_jst().isoformat()
     where, args = [], []
     if status in ("draft", "issued", "paid", "void"):
         where.append("i.status=?")
@@ -1128,6 +1145,10 @@ def invoices(request: Request, q: str = "", status: str = "", tenant_id: int = 0
     if tenant_id:
         where.append("i.tenant_id=?")
         args.append(tenant_id)
+    if overdue:
+        # Issued, still open, and past its due date on the operator calendar.
+        where.append("i.status='issued' AND i.due_date<>'' AND i.due_date<?")
+        args.append(today)
     if stripe in STRIPE_FILTERS:
         values = STRIPE_FILTERS[stripe]
         where.append("i.stripe_status IN (" + ",".join("?" * len(values)) + ")")
@@ -1150,14 +1171,19 @@ def invoices(request: Request, q: str = "", status: str = "", tenant_id: int = 0
                  COALESCE(SUM(CASE WHEN status='issued' THEN 1 ELSE 0 END),0) AS issued,
                  COALESCE(SUM(CASE WHEN status='paid' THEN 1 ELSE 0 END),0) AS paid,
                  COALESCE(SUM(CASE WHEN status='void' THEN 1 ELSE 0 END),0) AS void,
-                 COALESCE(SUM(CASE WHEN status='paid' THEN total_yen ELSE 0 END),0) AS paid_total
+                 COALESCE(SUM(CASE WHEN status='paid' THEN total_yen ELSE 0 END),0) AS paid_total,
+                 COALESCE(SUM(CASE WHEN status='issued' AND due_date<>'' AND due_date<?
+                               THEN 1 ELSE 0 END),0) AS overdue,
+                 COALESCE(SUM(CASE WHEN status='issued' AND due_date<>'' AND due_date<?
+                               THEN total_yen ELSE 0 END),0) AS overdue_total
           FROM invoices
-        """).fetchone()
+        """, (today, today)).fetchone()
         stripe_summary = stripe_state.summary(db)
     return {"items": [dict(row) for row in rows], "total": total, "page": max(1, page),
             "limit": limit, "summary": {**dict(summary), "stripe": stripe_summary},
             "sort": sort if sort in INVOICE_SORTS else "",
-            "stripe": stripe if stripe in STRIPE_FILTERS else ""}
+            "stripe": stripe if stripe in STRIPE_FILTERS else "",
+            "overdue": bool(overdue)}
 
 
 # ---------------------------------------------------------------------------
@@ -1184,8 +1210,10 @@ def _csv_response(rows: list, header: list, filename: str) -> StreamingResponse:
 
 
 @app.get("/api/export/licenses.csv")
-def export_licenses(request: Request, state: str = "", tenant_id: int = 0) -> StreamingResponse:
+def export_licenses(request: Request, q: str = "", state: str = "", tenant_id: int = 0) -> StreamingResponse:
+    """Same filters as the licence list, so a filtered screen exports as seen."""
     _require(request)
+    needle = (q or "").strip().lower()
     where, args = [], []
     if state in LICENSE_STATES:
         where.append("l.state=?")
@@ -1193,6 +1221,9 @@ def export_licenses(request: Request, state: str = "", tenant_id: int = 0) -> St
     if tenant_id:
         where.append("l.tenant_id=?")
         args.append(int(tenant_id))
+    if needle:
+        where.append("(CAST(l.license_id AS TEXT) LIKE ? OR l.label LIKE ? OR t.name LIKE ? OR t.slug LIKE ?)")
+        args.extend([f"%{needle}%"] * 4)
     clause = (" WHERE " + " AND ".join(where)) if where else ""
     args = tuple(args)
     with closing(connect()) as db:
@@ -1212,7 +1243,7 @@ def export_licenses(request: Request, state: str = "", tenant_id: int = 0) -> St
 
 @app.get("/api/export/invoices.csv")
 def export_invoices(request: Request, status: str = "", tenant_id: int = 0, stripe: str = "",
-                    q: str = "") -> StreamingResponse:
+                    q: str = "", overdue: int = 0) -> StreamingResponse:
     """Same filters as the invoice list, so a filtered screen exports as seen.
 
     Stripe columns are included because the list shows them: an operator
@@ -1220,6 +1251,7 @@ def export_invoices(request: Request, status: str = "", tenant_id: int = 0, stri
     is still open.
     """
     _require(request)
+    today = crm_time.today_jst().isoformat()
     where, args = [], []
     if status in INVOICE_LABELS:
         where.append("i.status=?")
@@ -1227,6 +1259,9 @@ def export_invoices(request: Request, status: str = "", tenant_id: int = 0, stri
     if tenant_id:
         where.append("i.tenant_id=?")
         args.append(int(tenant_id))
+    if overdue:
+        where.append("i.status='issued' AND i.due_date<>'' AND i.due_date<?")
+        args.append(today)
     if stripe in STRIPE_FILTERS:
         values = STRIPE_FILTERS[stripe]
         where.append("i.stripe_status IN (" + ",".join("?" * len(values)) + ")")
@@ -1251,6 +1286,8 @@ def export_invoices(request: Request, status: str = "", tenant_id: int = 0, stri
         suffix += f"-tenant{int(tenant_id)}"
     if stripe in STRIPE_FILTERS:
         suffix += f"-{stripe}"
+    if overdue:
+        suffix += "-overdue"
     return _csv_response(data, ["契約先", "請求番号", "対象月", "金額", "状態", "発行日", "支払期限",
                                 "決済状態", "決済失敗理由", "決済更新 (JST)"],
                          f"TUTI請求書{suffix}.csv")

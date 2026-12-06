@@ -99,6 +99,38 @@
     if (minutes < 1440) return `${Math.round(minutes / 60)}時間前`;
     return `${Math.round(minutes / 1440)}日前`;
   }
+  function jstDayNumber(date) {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: JST, year: 'numeric', month: '2-digit', day: '2-digit'
+    }).formatToParts(date);
+    const pick = type => Number(parts.find(part => part.type === type).value);
+    return Date.UTC(pick('year'), pick('month') - 1, pick('day'));
+  }
+  // Calendar days until a stamp on the operator's (JST) calendar; negative when
+  // it has already passed. "Today" counts as 0, matching the server.
+  function daysUntil(value) {
+    const stamp = parseStamp(value);
+    if (!stamp) return null;
+    return Math.round((jstDayNumber(stamp) - jstDayNumber(new Date())) / 86400000);
+  }
+  function expiryNote(value) {
+    const days = daysUntil(value);
+    if (days === null) return '';
+    if (days < 0) return `${-days}日超過`;
+    if (days === 0) return '本日期限';
+    // A licence two decades out needs no countdown; keep the column quiet.
+    if (days > 365) return '';
+    return `あと${days}日`;
+  }
+  function overdueDays(row) {
+    if (!row || row.status !== 'issued') return 0;
+    const days = daysUntil(row.due_date);
+    return days !== null && days < 0 ? -days : 0;
+  }
+  function overdueNote(row) {
+    const days = overdueDays(row);
+    return days ? `支払期限を${days}日超過` : '';
+  }
 
   async function api(path, options = {}) {
     const headers = new Headers(options.headers || {});
@@ -468,23 +500,28 @@
         <td>${esc(yen(row.total_yen))}</td>
         <td>${invoiceBadge(row.status)}</td>
       </tr>`).join('') : '';
-    const attentionRows = (data.attention || []).map(row => `
+    const attentionRows = (data.attention || []).map(row => {
+      const remaining = row.expires_at ? expiryNote(row.expires_at) : '';
+      return `
       <tr>
         <td><a class="inline-link" href="#/tenants/${row.tenant_id}">${esc(row.tenant_name || '（不明）')}</a></td>
         <td>#${esc(row.license_id)}</td>
         <td>${esc(row.label || '（ラベルなし）')}</td>
         <td>${stateBadge(row.state)}</td>
-        <td>${row.expires_at ? esc(formatDate(row.expires_at)) : '無期限'}</td>
-      </tr>`).join('');
+        <td>${row.expires_at ? esc(formatDate(row.expires_at)) : '無期限'}
+          ${remaining ? `<div class="table-sub ${row.state === 'expired' ? 'late' : ''}">${esc(remaining)}</div>` : ''}</td>
+      </tr>`;
+    }).join('');
     setView(`
       ${pageHead('ADMIN CONSOLE', 'ダッシュボード', '管理者としてTUTIの全テナントを横断して確認します。',
         `<button class="button" data-action="sync">今すぐ同期</button><a class="button quiet" href="#/connection">接続</a>`)}
       ${stale ? `<p class="panel-note stale-note">${icon('clock')}キャッシュ表示中 — 最終同期 ${esc(formatDateTime(data.last_sync))}。SSOで再接続すると最新になります。</p>` : ''}
       <section class="metrics">
         <article class="metric"><span class="metric-label">${icon('building')}契約先</span><strong>${numberFormat.format(k.active_tenants)}<small>件</small></strong><p class="metric-note">全 ${numberFormat.format(k.tenants)} 件</p></article>
-        <article class="metric"><span class="metric-label">${icon('key')}ライセンス</span><strong>${numberFormat.format(k.active_licenses)}<small>件</small></strong><p class="metric-note">全 ${numberFormat.format(k.licenses)} 件 / 30日以内に期限 ${numberFormat.format(k.expiring_licenses)} 件</p></article>
+        <article class="metric"><span class="metric-label">${icon('key')}ライセンス</span><strong>${numberFormat.format(k.active_licenses)}<small>件</small></strong><p class="metric-note">全 ${numberFormat.format(k.licenses)} 件 / ${data.warn_days}日以内に期限 ${numberFormat.format(k.expiring_licenses)} 件</p></article>
         <article class="metric ${k.expired_licenses ? 'alert' : ''}"><span class="metric-label">${icon('clock')}期限切れ</span><strong>${numberFormat.format(k.expired_licenses)}<small>件</small></strong><p class="metric-note">要フォロー</p></article>
         <article class="metric ${k.unpaid_count ? 'alert' : ''}"><span class="metric-label">${icon('invoice')}未払い請求</span><strong>${numberFormat.format(k.unpaid_count)}<small>件</small></strong><p class="metric-note">${yen(k.unpaid_amount)}</p></article>
+        <article class="metric ${k.overdue_count ? 'alert' : ''}"><span class="metric-label">${icon('clock')}支払期限超過</span><strong>${numberFormat.format(k.overdue_count)}<small>件</small></strong><p class="metric-note">${yen(k.overdue_amount)} / 未払いのうち</p></article>
         <article class="metric ${stripe.failed_events || stripe.counts.failed ? 'alert' : ''}"><span class="metric-label">${icon('card')}Stripe決済</span><strong>${numberFormat.format(stripe.success_rate)}<small>%</small></strong><p class="metric-note">決済済み ${numberFormat.format(stripe.counts.completed)} / 追跡 ${numberFormat.format(stripe.tracked)} 件</p></article>
       </section>
       <div class="dash-grid">
@@ -530,7 +567,8 @@
     ['q', 'sort'].forEach(key => { if (params.get(key)) query.set(key, params.get(key)); });
     const data = await api(`/api/tenants?${query.toString()}`);
     if (token !== state.routeToken) return;
-    state.tenantOptions = data.items;
+    // Only the unfiltered list is a complete option set for other screens.
+    if (!params.get('q')) state.tenantOptions = data.items;
     const rows = data.items.map(row => `
       <tr>
         <td><a class="inline-link" href="#/tenants/${row.tenant_id}">${esc(row.name)}</a><div class="table-sub">${esc(row.slug)} · #${row.tenant_id}${copyButton(row.slug, 'slug')}</div></td>
@@ -579,7 +617,8 @@
         <td>${stateBadge(row.state)}</td>
         <td>${esc(row.max_devices)}</td>
         <td>${esc(row.active_sessions)}</td>
-        <td>${row.expires_at ? esc(formatDate(row.expires_at)) : '無期限'}</td>
+        <td>${row.expires_at ? esc(formatDate(row.expires_at)) : '無期限'}
+          ${row.expires_at && expiryNote(row.expires_at) ? `<div class="table-sub ${row.state === 'expired' ? 'late' : ''}">${esc(expiryNote(row.expires_at))}</div>` : ''}</td>
         <td>${row.created_at ? esc(formatDate(row.created_at)) : ''}</td>
       </tr>`).join('');
     const monthlyChart = monthlyChartSvg(data.monthly || []);
@@ -596,8 +635,9 @@
         <td>${esc(row.invoice_number)}${copyButton(row.invoice_number, '請求番号')}</td>
         <td>${esc(row.billing_period)}</td>
         <td>${esc(yen(row.total_yen))}</td>
-        <td>${invoiceBadge(row.status)}</td>
-        <td>${row.due_date ? esc(formatDate(row.due_date)) : ''}</td>
+        <td>${invoiceBadge(row.status)}${overdueDays(row) ? ' <span class="badge late">期限超過</span>' : ''}</td>
+        <td>${row.due_date ? esc(formatDate(row.due_date)) : ''}
+          ${overdueNote(row) ? `<div class="table-sub late">${esc(overdueNote(row))}</div>` : ''}</td>
       </tr>`).join('');
     setView(`
       <div class="detail-hero">
@@ -621,8 +661,8 @@
       </div>
       <section class="metrics">
         <article class="metric"><span class="metric-label">${icon('key')}ライセンス</span><strong>${numberFormat.format(summary.licenses)}<small>件</small></strong><p class="metric-note">有効 ${numberFormat.format(summary.active_licenses)} 件</p></article>
-        <article class="metric ${summary.expiring_licenses ? 'alert' : ''}"><span class="metric-label">${icon('clock')}期限間近</span><strong>${numberFormat.format(summary.expiring_licenses)}<small>件</small></strong><p class="metric-note">30日以内</p></article>
-        <article class="metric ${summary.unpaid_count ? 'alert' : ''}"><span class="metric-label">${icon('invoice')}未払い</span><strong>${numberFormat.format(summary.unpaid_count)}<small>件</small></strong><p class="metric-note">${yen(summary.unpaid_amount)}</p></article>
+        <article class="metric ${summary.expiring_licenses ? 'alert' : ''}"><span class="metric-label">${icon('clock')}期限間近</span><strong>${numberFormat.format(summary.expiring_licenses)}<small>件</small></strong><p class="metric-note">${data.warn_days}日以内</p></article>
+        <article class="metric ${summary.unpaid_count ? 'alert' : ''}"><span class="metric-label">${icon('invoice')}未払い</span><strong>${numberFormat.format(summary.unpaid_count)}<small>件</small></strong><p class="metric-note">${yen(summary.unpaid_amount)}${summary.overdue_count ? ` · 期限超過 ${numberFormat.format(summary.overdue_count)}件` : ''}</p></article>
         <article class="metric"><span class="metric-label">${icon('chart')}入金済み</span><strong>${yen(summary.paid_amount)}</strong><p class="metric-note">累計</p></article>
       </section>
       <section class="card detail-section">
@@ -653,6 +693,7 @@
     const data = await api(`/api/licenses?${query.toString()}`);
     if (token !== state.routeToken) return;
     const tenants = state.tenantOptions.length ? state.tenantOptions : (await api('/api/tenants')).items;
+    if (token !== state.routeToken) return;
     state.tenantOptions = tenants;
     const pages = Math.max(1, Math.ceil(data.total / data.limit));
     const rows = data.items.map(row => `
@@ -663,11 +704,12 @@
         <td>${stateBadge(row.state)}</td>
         <td>${esc(row.max_devices)}</td>
         <td>${esc(row.active_sessions)}</td>
-        <td>${row.expires_at ? esc(formatDate(row.expires_at)) : '無期限'}</td>
+        <td>${row.expires_at ? esc(formatDate(row.expires_at)) : '無期限'}
+          ${row.expires_at && expiryNote(row.expires_at) ? `<div class="table-sub ${row.state === 'expired' ? 'late' : ''}">${esc(expiryNote(row.expires_at))}</div>` : ''}</td>
       </tr>`).join('');
     setView(`
       ${pageHead('LICENSES', 'ライセンス', '全テナントのライセンスを管理APIから横断検索します。',
-        '<a class="button quiet" href="#/licenses?state=expiring&sort=expires_asc">30日以内</a>'
+        `<a class="button quiet" href="#/licenses?state=expiring&sort=expires_asc">${data.warn_days}日以内</a>`
         + '<a class="button quiet" href="#/licenses?state=expired&sort=expires_asc">期限切れ</a>'
         + `<a class="button quiet" href="/api/export/licenses.csv${csvQuery(params, ['q', 'state', 'tenant_id'])}">この条件でCSV</a>`
         + copyLinkButton('この検索条件のリンク')) }
@@ -705,9 +747,12 @@
   // --------------------------------------------------------------- billing
   async function renderBilling(params, token) {
     const query = new URLSearchParams();
-    ['q', 'status', 'tenant_id', 'page', 'sort', 'stripe'].forEach(key => { if (params.get(key)) query.set(key, params.get(key)); });
+    ['q', 'status', 'tenant_id', 'page', 'sort', 'stripe', 'overdue'].forEach(key => { if (params.get(key)) query.set(key, params.get(key)); });
     const data = await api(`/api/invoices?${query.toString()}`);
     if (token !== state.routeToken) return;
+    const tenants = state.tenantOptions.length ? state.tenantOptions : (await api('/api/tenants')).items;
+    if (token !== state.routeToken) return;
+    state.tenantOptions = tenants;
     const pages = Math.max(1, Math.ceil(data.total / data.limit));
     const rows = data.items.map(row => `
       <tr>
@@ -715,19 +760,22 @@
         <td>${esc(row.invoice_number)}${copyButton(row.invoice_number, '請求番号')}</td>
         <td>${esc(row.billing_period)}</td>
         <td>${esc(yen(row.total_yen))}</td>
-        <td>${invoiceBadge(row.status)}</td>
+        <td>${invoiceBadge(row.status)}${overdueDays(row) ? ' <span class="badge late">期限超過</span>' : ''}</td>
         <td>${stripeBadge(row.stripe_status, row.stripe_failure)}</td>
-        <td>${row.due_date ? esc(formatDate(row.due_date)) : ''}</td>
+        <td>${row.due_date ? esc(formatDate(row.due_date)) : ''}
+          ${overdueNote(row) ? `<div class="table-sub late">${esc(overdueNote(row))}</div>` : ''}</td>
         <td><button class="button quiet small" data-payments="${row.invoice_id}">決済履歴</button></td>
       </tr>`).join('');
     const summary = data.summary || {};
     const stripeCounts = (summary.stripe && summary.stripe.counts) || {};
     setView(`
       ${pageHead('BILLING', '請求', '全テナントのAPI利用料請求を管理APIから表示します。',
-        `<a class="button quiet" href="/api/export/invoices.csv${csvQuery(params, ['q', 'status', 'tenant_id', 'stripe'])}">この条件でCSV</a>`
+        `<a class="button quiet" href="#/billing?overdue=1&sort=due_asc">期限超過</a>`
+        + `<a class="button quiet" href="/api/export/invoices.csv${csvQuery(params, ['q', 'status', 'tenant_id', 'stripe', 'overdue'])}">この条件でCSV</a>`
         + copyLinkButton('この検索条件のリンク')) }
       <section class="metrics">
         <article class="metric"><span class="metric-label">${icon('invoice')}発行済み</span><strong>${numberFormat.format(summary.issued || 0)}<small>件</small></strong><p class="metric-note">未入金</p></article>
+        <article class="metric ${summary.overdue ? 'alert' : ''}"><span class="metric-label">${icon('clock')}期限超過</span><strong>${numberFormat.format(summary.overdue || 0)}<small>件</small></strong><p class="metric-note">${yen(summary.overdue_total || 0)} / 未回収</p></article>
         <article class="metric"><span class="metric-label">${icon('chart')}入金済み</span><strong>${yen(summary.paid_total || 0)}</strong><p class="metric-note">${numberFormat.format(summary.paid || 0)} 件</p></article>
         <article class="metric"><span class="metric-label">${icon('clock')}下書き</span><strong>${numberFormat.format(summary.draft || 0)}<small>件</small></strong><p class="metric-note">未発行</p></article>
         <article class="metric"><span class="metric-label">${icon('x')}無効</span><strong>${numberFormat.format(summary.void || 0)}<small>件</small></strong><p class="metric-note">取消済み</p></article>
@@ -741,6 +789,10 @@
             ${Object.entries(INVOICE_LABELS).map(([value, label]) =>
               `<option value="${value}" ${params.get('status') === value ? 'selected' : ''}>${esc(label)}</option>`).join('')}
           </select>
+          <select class="select" name="tenant_id" aria-label="契約先">
+            <option value="">すべての契約先</option>
+            ${tenants.map(row => `<option value="${row.tenant_id}" ${String(params.get('tenant_id')) === String(row.tenant_id) ? 'selected' : ''}>${esc(row.name)}</option>`).join('')}
+          </select>
           <select class="select" name="stripe" aria-label="Stripe決済">
             <option value="">決済すべて</option>
             ${Object.entries({ open: '未払い・作成中', completed: '決済済み', failed: '失敗', expired: '期限切れ', none: '決済記録なし' })
@@ -751,6 +803,7 @@
             ${Object.entries(INVOICE_SORT_LABELS).map(([value, label]) =>
               `<option value="${value}" ${(params.get('sort') || '') === value ? 'selected' : ''}>${esc(label)}</option>`).join('')}
           </select>
+          <label class="check"><input type="checkbox" name="overdue" value="1" ${params.get('overdue') ? 'checked' : ''}>期限超過のみ</label>
           <button class="button" type="submit">絞り込む</button><a class="button quiet" href="#/billing">解除</a>
         </div></form>
         ${rows ? `<div class="table-wrap"><table class="data"><thead><tr>
@@ -1139,6 +1192,7 @@
         ? `同期しました（契約先 ${result.counts.tenants} / ライセンス ${result.counts.licenses} / 請求 ${result.counts.invoices}）`
           + (changes ? ` · 変化 ${changes}` : ' · 変化なし')
         : '一部のデータを取得できませんでした', !result.ok);
+      state.tenantOptions = [];
       state.connection = await api('/api/connection');
       await route();
     } catch (error) {
