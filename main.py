@@ -7,7 +7,8 @@ the app reads the admin APIs used by the admin center:
     ha/api-billing-admin.php invoices
 
 Nothing is registered per tenant and no tenant API key is stored anywhere.
-The app only reads; issuing, pausing or invoicing stays in the admin center.
+The app only reads TUTI; issuing, pausing or invoicing stays in the admin center.
+Cancellation planning and customer notes are stored locally in the CRM.
 """
 from __future__ import annotations
 
@@ -24,7 +25,7 @@ import threading
 import time
 import urllib.parse
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import date
 from pathlib import Path
 from typing import Optional
 
@@ -68,6 +69,7 @@ def env_base() -> str:
 LICENSE_STATES = ("active", "paused", "expired", "expiring", "revoked")
 STATE_LABELS = {"active": "有効", "paused": "停止", "expired": "期限切れ", "expiring": "期限間近", "revoked": "失効"}
 INVOICE_LABELS = {"draft": "下書き", "issued": "発行済み", "paid": "入金済み", "void": "無効"}
+CANCELLATION_LABELS = {"scheduled": "解約予定", "done": "解約済み", "withdrawn": "撤回"}
 TENANT_STATUS_LABELS = {"active": "有効", "suspended": "停止", "deleted": "削除"}
 
 LOGIN_WINDOW_SECONDS = 300
@@ -270,6 +272,28 @@ def initialize() -> None:
         CREATE INDEX IF NOT EXISTS licenses_state_idx ON licenses(state);
         CREATE INDEX IF NOT EXISTS invoices_status_idx ON invoices(status);
         CREATE INDEX IF NOT EXISTS invoices_tenant_idx ON invoices(tenant_id);
+        CREATE TABLE IF NOT EXISTS cancellations (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          tenant_id INTEGER NOT NULL,
+          effective_date TEXT NOT NULL DEFAULT '',
+          reason TEXT NOT NULL DEFAULT '',
+          note TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL DEFAULT 'scheduled',
+          created_at TEXT NOT NULL DEFAULT '',
+          updated_at TEXT NOT NULL DEFAULT '',
+          created_by TEXT NOT NULL DEFAULT ''
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS cancellations_open_idx
+          ON cancellations(tenant_id) WHERE status='scheduled';
+        CREATE INDEX IF NOT EXISTS cancellations_status_idx ON cancellations(status);
+        CREATE TABLE IF NOT EXISTS tenant_notes (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          tenant_id INTEGER NOT NULL,
+          body TEXT NOT NULL DEFAULT '',
+          created_at TEXT NOT NULL DEFAULT '',
+          created_by TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS tenant_notes_tenant_idx ON tenant_notes(tenant_id);
         """)
         for legacy in ("customers", "customer_cache", "companies", "contacts", "deals", "activities", "tasks", "tuti_cache"):
             db.execute(f"DROP TABLE IF EXISTS {legacy}")
@@ -352,6 +376,21 @@ class LoginIn(BaseModel):
 
 class BaseIn(BaseModel):
     base_url: str = Field(default="", max_length=300)
+
+
+class CancellationIn(BaseModel):
+    tenant_id: int = Field(ge=1)
+    effective_date: str = Field(min_length=10, max_length=10)
+    reason: str = Field(default="", max_length=200)
+    note: str = Field(default="", max_length=2000)
+
+
+class CancellationStatusIn(BaseModel):
+    status: str = Field(pattern="^(scheduled|done|withdrawn)$")
+
+
+class NoteIn(BaseModel):
+    body: str = Field(min_length=1, max_length=2000)
 
 
 @app.on_event("startup")
@@ -470,24 +509,53 @@ def _int_value(value, default: int = 0) -> int:
         return default
 
 
-def _license_state(row: dict) -> str:
+def _actor(session: dict) -> str:
+    return str(session.get("name") or session.get("sub") or "管理者")[:120]
+
+
+def _cancel_date(value: str) -> str:
+    """Keep cancellation dates as plain JST calendar days, not timestamps."""
+    try:
+        parsed = date.fromisoformat((value or "").strip())
+    except ValueError as exc:
+        raise HTTPException(422, "解約日は YYYY-MM-DD 形式で入力してください") from exc
+    if not 2000 <= parsed.year <= 2100:
+        raise HTTPException(422, "解約日が範囲外です")
+    return parsed.isoformat()
+
+
+def _cancel_item(db: sqlite3.Connection, cancel_id: int) -> Optional[dict]:
+    row = db.execute("""
+      SELECT c.*, COALESCE(t.name, "") AS tenant_name, COALESCE(t.slug, "") AS tenant_slug
+      FROM cancellations c LEFT JOIN tenants t ON t.tenant_id=c.tenant_id
+      WHERE c.id=?
+    """, (cancel_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def _warn_days() -> int:
+    """The operator's expiry window, shared with the notification e-mail."""
+    return notify.settings()["warn_days"]
+
+
+def _license_state(row: dict, warn_days: Optional[int] = None) -> str:
+    """Classify a licence on the operator's calendar (JST).
+
+    "expires_at" is UTC, but "expires today" means today in JST. The list and
+    the alert e-mail use the same CRM_EXPIRY_WARN_DAYS window, so a licence
+    never shows as 期限間近 in one place and 有効 in the other.
+    """
     if row.get("revoked_at"):
         return "revoked"
     if not row.get("active"):
         return "paused"
-    expires = str(row.get("expires_at") or "")
-    if expires:
-        try:
-            when = datetime.strptime(expires[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
-        except ValueError:
-            when = None
-        if when is not None:
-            now = datetime.now(timezone.utc)
-            if when <= now:
-                return "expired"
-            if (when - now).days <= 30:
-                return "expiring"
-    return "active"
+    remaining = crm_time.days_until(str(row.get("expires_at") or ""))
+    if remaining is None:
+        return "active"
+    if remaining < 0:
+        return "expired"
+    window = _warn_days() if warn_days is None else warn_days
+    return "expiring" if remaining <= window else "active"
 
 
 @app.get("/api/connection")
@@ -890,7 +958,8 @@ def _tenant_rows(db: sqlite3.Connection, sort: str = "") -> list:
         (SELECT COUNT(*) FROM licenses l WHERE l.tenant_id=t.tenant_id AND l.state='expiring') AS expiring_licenses,
         (SELECT COUNT(*) FROM invoices i WHERE i.tenant_id=t.tenant_id AND i.status='issued') AS unpaid_count,
         (SELECT COALESCE(SUM(i.total_yen),0) FROM invoices i WHERE i.tenant_id=t.tenant_id AND i.status='issued') AS unpaid_amount,
-        (SELECT COALESCE(SUM(i.total_yen),0) FROM invoices i WHERE i.tenant_id=t.tenant_id AND i.status='paid') AS paid_amount
+        (SELECT COALESCE(SUM(i.total_yen),0) FROM invoices i WHERE i.tenant_id=t.tenant_id AND i.status='paid') AS paid_amount,
+        (SELECT MIN(c.effective_date) FROM cancellations c WHERE c.tenant_id=t.tenant_id AND c.status='scheduled') AS cancel_date
       FROM tenants t ORDER BY {order}
     """).fetchall()
     return [dict(row) for row in rows]
@@ -899,6 +968,7 @@ def _tenant_rows(db: sqlite3.Connection, sort: str = "") -> list:
 @app.get("/api/dashboard")
 def dashboard(request: Request) -> dict:
     _require(request)
+    today = crm_time.today_jst().isoformat()
     with closing(connect()) as db:
         tenants = _tenant_rows(db)
         state = _sync_state(db)
@@ -910,9 +980,14 @@ def dashboard(request: Request) -> dict:
             (SELECT COUNT(*) FROM licenses WHERE state='expired') AS expired_licenses,
             (SELECT COUNT(*) FROM invoices WHERE status='issued') AS unpaid_count,
             (SELECT COALESCE(SUM(total_yen),0) FROM invoices WHERE status='issued') AS unpaid_amount,
+            (SELECT COUNT(*) FROM invoices WHERE status='issued' AND due_date<>'' AND due_date<?) AS overdue_count,
+            (SELECT COALESCE(SUM(total_yen),0) FROM invoices WHERE status='issued' AND due_date<>'' AND due_date<?) AS overdue_amount,
             (SELECT COALESCE(SUM(total_yen),0) FROM invoices WHERE status='paid') AS paid_amount,
-            (SELECT COUNT(*) FROM invoices) AS invoices
-        """).fetchone()
+            (SELECT COUNT(*) FROM invoices) AS invoices,
+            (SELECT COUNT(*) FROM cancellations WHERE status='scheduled') AS cancel_scheduled,
+            (SELECT COUNT(*) FROM cancellations WHERE status='done') AS cancel_done,
+            (SELECT MIN(effective_date) FROM cancellations WHERE status='scheduled') AS next_cancel_date
+        """, (today, today)).fetchone()
         recent = [dict(row) for row in db.execute(
             "SELECT * FROM invoices ORDER BY billing_period DESC, invoice_id DESC LIMIT 6").fetchall()]
         top = [row for row in tenants if row["licenses"]][:8]
@@ -933,8 +1008,16 @@ def dashboard(request: Request) -> dict:
             "invoices": counts["invoices"],
             "unpaid_count": counts["unpaid_count"],
             "unpaid_amount": counts["unpaid_amount"],
+            "overdue_count": counts["overdue_count"],
+            "overdue_amount": counts["overdue_amount"],
             "paid_amount": counts["paid_amount"],
         },
+        "cancellations": {
+            "scheduled": counts["cancel_scheduled"],
+            "done": counts["cancel_done"],
+            "next": counts["next_cancel_date"] or "",
+        },
+        "warn_days": _warn_days(),
         "tenants": top,
         "recent_invoices": recent,
         "attention": attention,
@@ -998,6 +1081,7 @@ def search(request: Request, q: str = "", limit: int = 5) -> dict:
 @app.get("/api/tenants/{tenant_id}")
 def tenant_detail(tenant_id: int, request: Request) -> dict:
     _require(request)
+    today = crm_time.today_jst().isoformat()
     with closing(connect()) as db:
         tenant = db.execute("SELECT * FROM tenants WHERE tenant_id=?", (tenant_id,)).fetchone()
         if not tenant:
@@ -1016,9 +1100,13 @@ def tenant_detail(tenant_id: int, request: Request) -> dict:
         billing = db.execute("""
           SELECT COALESCE(SUM(CASE WHEN status='issued' THEN total_yen ELSE 0 END),0) AS unpaid_amount,
                  COUNT(CASE WHEN status='issued' THEN 1 END) AS unpaid_count,
+                 COALESCE(SUM(CASE WHEN status='issued' AND due_date<>'' AND due_date<?
+                               THEN 1 ELSE 0 END),0) AS overdue_count,
+                 COALESCE(SUM(CASE WHEN status='issued' AND due_date<>'' AND due_date<?
+                               THEN total_yen ELSE 0 END),0) AS overdue_amount,
                  COALESCE(SUM(CASE WHEN status='paid' THEN total_yen ELSE 0 END),0) AS paid_amount
           FROM invoices WHERE tenant_id=?
-        """, (tenant_id,)).fetchone()
+        """, (today, today, tenant_id)).fetchone()
         monthly = [dict(row) for row in db.execute("""
           SELECT billing_period, COUNT(*) AS count, COALESCE(SUM(total_yen),0) AS total,
                  COALESCE(SUM(CASE WHEN status='issued' THEN total_yen ELSE 0 END),0) AS unpaid,
@@ -1026,12 +1114,24 @@ def tenant_detail(tenant_id: int, request: Request) -> dict:
           FROM invoices WHERE tenant_id=? GROUP BY billing_period
           ORDER BY billing_period DESC LIMIT 12
         """, (tenant_id,)).fetchall()]
+        cancellations = [dict(row) for row in db.execute("""
+          SELECT * FROM cancellations WHERE tenant_id=?
+          ORDER BY CASE status WHEN 'scheduled' THEN 0 WHEN 'done' THEN 1 ELSE 2 END,
+                   effective_date DESC, id DESC
+        """, (tenant_id,)).fetchall()]
+        notes = [dict(row) for row in db.execute(
+            "SELECT * FROM tenant_notes WHERE tenant_id=? ORDER BY id DESC LIMIT 50",
+            (tenant_id,)).fetchall()]
     return {
         "tenant": dict(tenant),
         "summary": {**dict(summary), **dict(billing)},
+        "warn_days": _warn_days(),
         "licenses": licenses,
         "invoices": invoices,
         "monthly": monthly,
+        "cancellations": cancellations,
+        "open_cancellation": next((row for row in cancellations if row["status"] == "scheduled"), None),
+        "notes": notes,
     }
 
 
@@ -1102,7 +1202,7 @@ def licenses(request: Request, q: str = "", state: str = "", tenant_id: int = 0,
             f"ORDER BY {LICENSE_SORTS.get(sort, LICENSE_SORTS[''])} LIMIT ? OFFSET ?",
             tuple(args) + (limit, offset)).fetchall()
     return {"items": [dict(row) for row in rows], "total": total, "page": max(1, page),
-            "limit": limit, "sort": sort if sort in LICENSE_SORTS else ""}
+            "limit": limit, "sort": sort if sort in LICENSE_SORTS else "", "warn_days": _warn_days()}
 
 
 STRIPE_FILTERS = {
@@ -1116,11 +1216,12 @@ STRIPE_FILTERS = {
 
 @app.get("/api/invoices")
 def invoices(request: Request, q: str = "", status: str = "", tenant_id: int = 0, page: int = 1,
-             limit: int = 50, sort: str = "", stripe: str = "") -> dict:
+             limit: int = 50, sort: str = "", stripe: str = "", overdue: int = 0) -> dict:
     _require(request)
     page = max(1, min(int(page or 1), 100_000))
     limit = max(1, min(int(limit or 50), 200))
     needle = (q or "").strip().lower()
+    today = crm_time.today_jst().isoformat()
     where, args = [], []
     if status in ("draft", "issued", "paid", "void"):
         where.append("i.status=?")
@@ -1128,6 +1229,10 @@ def invoices(request: Request, q: str = "", status: str = "", tenant_id: int = 0
     if tenant_id:
         where.append("i.tenant_id=?")
         args.append(tenant_id)
+    if overdue:
+        # Issued, still open, and past its due date on the operator calendar.
+        where.append("i.status='issued' AND i.due_date<>'' AND i.due_date<?")
+        args.append(today)
     if stripe in STRIPE_FILTERS:
         values = STRIPE_FILTERS[stripe]
         where.append("i.stripe_status IN (" + ",".join("?" * len(values)) + ")")
@@ -1150,14 +1255,147 @@ def invoices(request: Request, q: str = "", status: str = "", tenant_id: int = 0
                  COALESCE(SUM(CASE WHEN status='issued' THEN 1 ELSE 0 END),0) AS issued,
                  COALESCE(SUM(CASE WHEN status='paid' THEN 1 ELSE 0 END),0) AS paid,
                  COALESCE(SUM(CASE WHEN status='void' THEN 1 ELSE 0 END),0) AS void,
-                 COALESCE(SUM(CASE WHEN status='paid' THEN total_yen ELSE 0 END),0) AS paid_total
+                 COALESCE(SUM(CASE WHEN status='paid' THEN total_yen ELSE 0 END),0) AS paid_total,
+                 COALESCE(SUM(CASE WHEN status='issued' AND due_date<>'' AND due_date<?
+                               THEN 1 ELSE 0 END),0) AS overdue,
+                 COALESCE(SUM(CASE WHEN status='issued' AND due_date<>'' AND due_date<?
+                               THEN total_yen ELSE 0 END),0) AS overdue_total
           FROM invoices
-        """).fetchone()
+        """, (today, today)).fetchone()
         stripe_summary = stripe_state.summary(db)
     return {"items": [dict(row) for row in rows], "total": total, "page": max(1, page),
             "limit": limit, "summary": {**dict(summary), "stripe": stripe_summary},
             "sort": sort if sort in INVOICE_SORTS else "",
-            "stripe": stripe if stripe in STRIPE_FILTERS else ""}
+            "stripe": stripe if stripe in STRIPE_FILTERS else "",
+            "overdue": bool(overdue)}
+
+
+# ---------------------------------------------------------------------------
+# Cancellations and customer notes (stored locally in the CRM)
+# ---------------------------------------------------------------------------
+@app.get("/api/cancellations")
+def cancellations(request: Request, status: str = "", tenant_id: int = 0) -> dict:
+    _require(request)
+    today = crm_time.today_jst().isoformat()
+    where, args = [], []
+    if status in CANCELLATION_LABELS:
+        where.append("c.status=?")
+        args.append(status)
+    if tenant_id:
+        where.append("c.tenant_id=?")
+        args.append(tenant_id)
+    clause = (" WHERE " + " AND ".join(where)) if where else ""
+    month = today[:7]
+    with closing(connect()) as db:
+        rows = db.execute(f"""
+          SELECT c.*, COALESCE(t.name, '') AS tenant_name, COALESCE(t.slug, '') AS tenant_slug
+          FROM cancellations c LEFT JOIN tenants t ON t.tenant_id=c.tenant_id{clause}
+          ORDER BY CASE c.status WHEN 'scheduled' THEN 0 WHEN 'done' THEN 1 ELSE 2 END,
+                   CASE WHEN c.status='scheduled' THEN c.effective_date END ASC,
+                   c.effective_date DESC, c.id DESC
+        """, tuple(args)).fetchall()
+        # Keep the page metrics global: filtering the table must not make a
+        # scheduled cancellation look absent (and re-enable a conflicting
+        # restore action).
+        totals = db.execute("""
+          SELECT COALESCE(SUM(CASE WHEN status='scheduled' THEN 1 ELSE 0 END),0) AS scheduled,
+                 COALESCE(SUM(CASE WHEN status='done' THEN 1 ELSE 0 END),0) AS done,
+                 COALESCE(SUM(CASE WHEN status='withdrawn' THEN 1 ELSE 0 END),0) AS withdrawn,
+                 COALESCE(SUM(CASE WHEN status='done' AND substr(effective_date,1,7)=?
+                              THEN 1 ELSE 0 END),0) AS done_this_month
+          FROM cancellations
+        """, (month,)).fetchone()
+    items = []
+    for row in rows:
+        item = dict(row)
+        item["due"] = item["status"] == "scheduled" and item["effective_date"] < today
+        items.append(item)
+    summary = dict(totals)
+    return {"items": items, "summary": summary, "today": today,
+            "status": status if status in CANCELLATION_LABELS else "", "tenant_id": tenant_id}
+
+
+@app.post("/api/cancellations")
+def create_cancellation(payload: CancellationIn, request: Request) -> dict:
+    session = _require(request, write=True)
+    effective = _cancel_date(payload.effective_date)
+    now = _now()
+    with closing(connect()) as db:
+        if not db.execute("SELECT 1 FROM tenants WHERE tenant_id=?", (payload.tenant_id,)).fetchone():
+            raise HTTPException(404, "契約先が見つかりません")
+        if db.execute("SELECT 1 FROM cancellations WHERE tenant_id=? AND status='scheduled'",
+                      (payload.tenant_id,)).fetchone():
+            raise HTTPException(409, "この契約先にはすでに解約予定があります")
+        try:
+            cursor = db.execute(
+                "INSERT INTO cancellations (tenant_id, effective_date, reason, note, status, "
+                "created_at, updated_at, created_by) VALUES (?,?,?,?,'scheduled',?,?,?)",
+                (payload.tenant_id, effective, payload.reason.strip(), payload.note.strip(),
+                 now, now, _actor(session)))
+            db.commit()
+        except sqlite3.IntegrityError as exc:
+            raise HTTPException(409, "この契約先にはすでに解約予定があります") from exc
+        item = _cancel_item(db, cursor.lastrowid)
+    return {"ok": True, "item": item}
+
+
+@app.post("/api/cancellations/{cancel_id}/status")
+def update_cancellation(cancel_id: int, payload: CancellationStatusIn, request: Request) -> dict:
+    _require(request, write=True)
+    with closing(connect()) as db:
+        row = db.execute("SELECT tenant_id FROM cancellations WHERE id=?", (cancel_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "解約予定が見つかりません")
+        if payload.status == "scheduled":
+            other = db.execute(
+                "SELECT 1 FROM cancellations WHERE tenant_id=? AND status='scheduled' AND id<>?",
+                (row["tenant_id"], cancel_id)).fetchone()
+            if other:
+                raise HTTPException(409, "この契約先にはすでに解約予定があります")
+        db.execute("UPDATE cancellations SET status=?, updated_at=? WHERE id=?",
+                   (payload.status, _now(), cancel_id))
+        db.commit()
+        item = _cancel_item(db, cancel_id)
+    return {"ok": True, "item": item}
+
+
+@app.delete("/api/cancellations/{cancel_id}")
+def delete_cancellation(cancel_id: int, request: Request) -> dict:
+    _require(request, write=True)
+    with closing(connect()) as db:
+        cursor = db.execute("DELETE FROM cancellations WHERE id=?", (cancel_id,))
+        db.commit()
+    if not cursor.rowcount:
+        raise HTTPException(404, "解約予定が見つかりません")
+    return {"ok": True}
+
+
+@app.post("/api/tenants/{tenant_id}/notes")
+def add_tenant_note(tenant_id: int, payload: NoteIn, request: Request) -> dict:
+    session = _require(request, write=True)
+    body = payload.body.strip()
+    if not body:
+        raise HTTPException(422, "メモを入力してください")
+    with closing(connect()) as db:
+        if not db.execute("SELECT 1 FROM tenants WHERE tenant_id=?", (tenant_id,)).fetchone():
+            raise HTTPException(404, "契約先が見つかりません")
+        cursor = db.execute(
+            "INSERT INTO tenant_notes (tenant_id, body, created_at, created_by) VALUES (?,?,?,?)",
+            (tenant_id, body, _now(), _actor(session)))
+        db.commit()
+        item = dict(db.execute("SELECT * FROM tenant_notes WHERE id=?", (cursor.lastrowid,)).fetchone())
+    return {"ok": True, "item": item}
+
+
+@app.delete("/api/tenants/{tenant_id}/notes/{note_id}")
+def delete_tenant_note(tenant_id: int, note_id: int, request: Request) -> dict:
+    _require(request, write=True)
+    with closing(connect()) as db:
+        cursor = db.execute("DELETE FROM tenant_notes WHERE id=? AND tenant_id=?", (note_id, tenant_id))
+        db.commit()
+    if not cursor.rowcount:
+        raise HTTPException(404, "メモが見つかりません")
+    return {"ok": True}
 
 
 # ---------------------------------------------------------------------------
@@ -1184,8 +1422,10 @@ def _csv_response(rows: list, header: list, filename: str) -> StreamingResponse:
 
 
 @app.get("/api/export/licenses.csv")
-def export_licenses(request: Request, state: str = "", tenant_id: int = 0) -> StreamingResponse:
+def export_licenses(request: Request, q: str = "", state: str = "", tenant_id: int = 0) -> StreamingResponse:
+    """Same filters as the licence list, so a filtered screen exports as seen."""
     _require(request)
+    needle = (q or "").strip().lower()
     where, args = [], []
     if state in LICENSE_STATES:
         where.append("l.state=?")
@@ -1193,6 +1433,9 @@ def export_licenses(request: Request, state: str = "", tenant_id: int = 0) -> St
     if tenant_id:
         where.append("l.tenant_id=?")
         args.append(int(tenant_id))
+    if needle:
+        where.append("(CAST(l.license_id AS TEXT) LIKE ? OR l.label LIKE ? OR t.name LIKE ? OR t.slug LIKE ?)")
+        args.extend([f"%{needle}%"] * 4)
     clause = (" WHERE " + " AND ".join(where)) if where else ""
     args = tuple(args)
     with closing(connect()) as db:
@@ -1212,7 +1455,7 @@ def export_licenses(request: Request, state: str = "", tenant_id: int = 0) -> St
 
 @app.get("/api/export/invoices.csv")
 def export_invoices(request: Request, status: str = "", tenant_id: int = 0, stripe: str = "",
-                    q: str = "") -> StreamingResponse:
+                    q: str = "", overdue: int = 0) -> StreamingResponse:
     """Same filters as the invoice list, so a filtered screen exports as seen.
 
     Stripe columns are included because the list shows them: an operator
@@ -1220,6 +1463,7 @@ def export_invoices(request: Request, status: str = "", tenant_id: int = 0, stri
     is still open.
     """
     _require(request)
+    today = crm_time.today_jst().isoformat()
     where, args = [], []
     if status in INVOICE_LABELS:
         where.append("i.status=?")
@@ -1227,6 +1471,9 @@ def export_invoices(request: Request, status: str = "", tenant_id: int = 0, stri
     if tenant_id:
         where.append("i.tenant_id=?")
         args.append(int(tenant_id))
+    if overdue:
+        where.append("i.status='issued' AND i.due_date<>'' AND i.due_date<?")
+        args.append(today)
     if stripe in STRIPE_FILTERS:
         values = STRIPE_FILTERS[stripe]
         where.append("i.stripe_status IN (" + ",".join("?" * len(values)) + ")")
@@ -1251,6 +1498,8 @@ def export_invoices(request: Request, status: str = "", tenant_id: int = 0, stri
         suffix += f"-tenant{int(tenant_id)}"
     if stripe in STRIPE_FILTERS:
         suffix += f"-{stripe}"
+    if overdue:
+        suffix += "-overdue"
     return _csv_response(data, ["契約先", "請求番号", "対象月", "金額", "状態", "発行日", "支払期限",
                                 "決済状態", "決済失敗理由", "決済更新 (JST)"],
                          f"TUTI請求書{suffix}.csv")

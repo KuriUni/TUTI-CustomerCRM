@@ -366,6 +366,8 @@ progress.meter.small { height: 5px; }
   font-size: 11px;
 }
 .select:focus { border-color: #aebeff; outline: 0; box-shadow: 0 0 0 3px rgba(47, 85, 212, 0.08); }
+.check { display: inline-flex; align-items: center; gap: 5px; color: var(--ink-soft); font-size: 11px; font-weight: 700; white-space: nowrap; }
+.check input { margin: 0; accent-color: var(--brand); }
 .filter-count { color: var(--muted); font-size: 11px; }
 .result-count { color: var(--muted); font-size: 11px; }
 
@@ -390,6 +392,8 @@ table.data tbody tr:hover { background: #fbfcff; }
 .chart-wrap { overflow-x: auto; }
 .line-chart { display: block; width: 100%; height: auto; min-width: 420px; }
 .table-sub { margin-top: 3px; color: var(--muted); font-size: 10px; }
+.table-sub.late { color: var(--danger); font-weight: 700; }
+.badge.late { color: #a12626; background: var(--danger-soft); }
 .cell-actions { text-align: right; white-space: nowrap; }
 .cell-actions .icon-button { width: 28px; height: 28px; }
 .cell-main { display: flex; align-items: center; gap: 10px; min-width: 180px; }
@@ -733,6 +737,35 @@ table.data.compact { min-width: 0; }
 table.data.compact th, table.data.compact td { padding: 7px 10px; font-size: 11px; }
 .help-sheet.wide { width: min(660px, 100%); }
 .button-row { display: inline-flex; gap: 8px; align-items: center; }
+
+/* --------------------------------------------------- cancellations & notes */
+.form-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+.form-actions.full { grid-column: 1 / -1; }
+.form-actions .muted { font-size: 10px; line-height: 1.6; }
+.cancel-current { padding: 14px; border: 1px solid var(--line); border-radius: var(--radius-small);
+  background: var(--surface-soft); }
+.cancel-current-main { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 6px; }
+.cancel-current-main strong { font-size: 18px; letter-spacing: -0.02em; }
+.cancel-history { margin-top: 16px; padding-top: 10px; border-top: 1px solid var(--line); }
+.cancel-history-row { display: grid; grid-template-columns: auto 110px 1fr auto auto; align-items: center;
+  gap: 8px; padding: 7px 0; border-bottom: 1px solid var(--line); font-size: 11px; }
+.cancel-history-row:last-child { border-bottom: 0; }
+.note-card .note-form { display: grid; gap: 8px; }
+.note-card .note-form .field textarea { min-height: 72px; }
+.note-list { list-style: none; margin: 18px 0 0; padding: 0; display: grid; gap: 8px; }
+.note-item { position: relative; padding: 12px 40px 12px 14px; border: 1px solid var(--line);
+  border-radius: var(--radius-small); background: var(--surface-soft); }
+.note-item p { margin: 6px 0 0; font-size: 12px; line-height: 1.75; white-space: pre-wrap; overflow-wrap: anywhere; }
+.note-meta { display: flex; align-items: center; gap: 10px; color: var(--muted); font-size: 10px; }
+.note-meta strong { color: var(--ink-soft); }
+.note-item .note-delete { position: absolute; top: 8px; right: 8px; width: 26px; height: 26px; }
+.note-delete svg { width: 14px; height: 14px; }
+.memo-cell { max-width: 280px; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 11px; }
+.empty-state.compact { padding: 26px 16px; }
+@media (max-width: 620px) {
+  .cancel-history-row { grid-template-columns: auto 1fr auto auto; }
+  .cancel-history-row .muted { grid-column: 2 / -1; }
+}
 .stale-note { display: flex; align-items: center; gap: 6px; padding: 8px 12px; margin-bottom: 12px;
   border: 1px solid var(--warn-soft); border-radius: var(--radius-small);
   background: var(--warn-soft); color: var(--warn); font-size: 11px; font-weight: 600; }

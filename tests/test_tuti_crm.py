@@ -13,6 +13,7 @@ import unittest.mock
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import timedelta
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 _DATA_OWNER = "main" not in sys.modules
@@ -27,6 +28,7 @@ sys.path.insert(0, str(ROOT))
 
 import admin_api  # noqa: E402
 import admin_sso  # noqa: E402
+import crm_time  # noqa: E402
 import production_health  # noqa: E402
 import stripe_state  # noqa: E402
 import main  # noqa: E402
@@ -196,7 +198,8 @@ class AdminSyncTests(unittest.TestCase):
         os.environ["TUTI_ADMIN_SESSION"] = TOKEN
         os.environ["TUTI_ADMIN_BASE"] = "https://2415.jp"
         with main.closing(main.connect()) as db:
-            for table in ("tenants", "licenses", "invoices", "sync_state", "sync_digest", "admin_auth"):
+            for table in ("tenants", "licenses", "invoices", "cancellations", "tenant_notes",
+                          "sync_state", "sync_digest", "admin_auth"):
                 db.execute(f"DELETE FROM {table}")
             db.commit()
         original = admin_api._post
@@ -239,6 +242,21 @@ class AdminSyncTests(unittest.TestCase):
         self.assertEqual(states[1042], "paused")
         self.assertEqual(states[2051], "expired")
 
+    def test_license_states_follow_the_configured_warning_window(self):
+        today = crm_time.today_jst()
+        within = {"active": True, "expires_at": f"{(today + timedelta(days=45)).isoformat()} 00:00:00"}
+        outside = {"active": True, "expires_at": f"{(today + timedelta(days=75)).isoformat()} 00:00:00"}
+        with unittest.mock.patch.dict(os.environ, {"CRM_EXPIRY_WARN_DAYS": "60"}):
+            self.assertEqual(main._license_state(within), "expiring")
+            self.assertEqual(main._license_state(outside), "active")
+            self.assertEqual(main.licenses(_Request())["warn_days"], 60)
+            self.assertEqual(main.dashboard(_Request())["warn_days"], 60)
+        with unittest.mock.patch.dict(os.environ, {"CRM_EXPIRY_WARN_DAYS": "30"}):
+            self.assertEqual(main._license_state(within), "active")
+        # An expiry "today" is already expiring; it is not expired yet.
+        self.assertEqual(main._license_state(
+            {"active": True, "expires_at": f"{today.isoformat()} 00:00:00"}), "expiring")
+
     def test_dashboard_and_tenant_rollups(self):
         main.sync(_Request())
         data = main.dashboard(_Request())
@@ -264,6 +282,111 @@ class AdminSyncTests(unittest.TestCase):
         first = main.invoices(_Request(), limit=1)["items"]
         self.assertEqual(len(first), 1)
         self.assertEqual(main.invoices(_Request(), limit=1)["total"], 2)
+        self.assertEqual([row["invoice_number"] for row in main.invoices(_Request(), tenant_id=13)["items"]],
+                         ["INV-2026-0014"])
+
+    def test_overdue_invoices_are_filtered_and_summarised(self):
+        main.sync(_Request())
+        yesterday = (crm_time.today_jst() - timedelta(days=1)).isoformat()
+        tomorrow = (crm_time.today_jst() + timedelta(days=1)).isoformat()
+        with main.closing(main.connect()) as db:
+            db.execute("UPDATE invoices SET due_date=? WHERE invoice_id=88", (yesterday,))
+            db.execute("UPDATE invoices SET due_date=? WHERE invoice_id=91", (tomorrow,))
+            db.commit()
+
+        overdue = main.invoices(_Request(), overdue=1)
+        self.assertEqual([row["invoice_number"] for row in overdue["items"]], ["INV-2026-0011"])
+        self.assertTrue(overdue["overdue"])
+        self.assertEqual(overdue["summary"]["overdue"], 1)
+        self.assertEqual(overdue["summary"]["overdue_total"], 24800)
+        self.assertFalse(main.invoices(_Request())["overdue"])
+        # A paid invoice never becomes overdue even when its due date has passed.
+        self.assertEqual([row["invoice_number"] for row in main.invoices(_Request(), overdue=1)["items"]],
+                         ["INV-2026-0011"])
+
+        kpis = main.dashboard(_Request())["kpis"]
+        self.assertEqual(kpis["overdue_count"], 1)
+        self.assertEqual(kpis["overdue_amount"], 24800)
+        detail = main.tenant_detail(12, _Request())
+        self.assertEqual(detail["summary"]["overdue_count"], 1)
+        self.assertEqual(detail["summary"]["overdue_amount"], 24800)
+
+        exported = main.export_invoices(_Request(), overdue=1)
+        body = _stream_bytes(exported).decode("utf-8")
+        self.assertIn("INV-2026-0011", body)
+        self.assertNotIn("INV-2026-0014", body)
+        self.assertIn("-overdue", urllib.parse.unquote(exported.headers["content-disposition"]))
+
+    def test_cancellations_can_be_planned_completed_and_withdrawn(self):
+        main.sync(_Request())
+        with self.assertRaises(main.HTTPException) as invalid_date:
+            main.create_cancellation(
+                main.CancellationIn(tenant_id=12, effective_date="2026-13-01"), _Request())
+        self.assertEqual(invalid_date.exception.status_code, 422)
+        today = crm_time.today_jst()
+        created = main.create_cancellation(
+            main.CancellationIn(tenant_id=12, effective_date=today.isoformat(),
+                                reason="更新を見送り", note="担当者に確認済み"), _Request())
+        cancel_id = created["item"]["id"]
+        self.assertEqual(created["item"]["status"], "scheduled")
+        self.assertEqual(created["item"]["tenant_name"], "みなと商事")
+        self.assertEqual(created["item"]["created_by"], "管理者")
+
+        listing = main.cancellations(_Request())
+        self.assertEqual(listing["summary"]["scheduled"], 1)
+        self.assertEqual(listing["items"][0]["effective_date"], today.isoformat())
+        filtered = main.cancellations(_Request(), status="done")
+        self.assertEqual(filtered["items"], [])
+        self.assertEqual(filtered["summary"]["scheduled"], 1)
+        with self.assertRaises(main.HTTPException) as duplicate:
+            main.create_cancellation(
+                main.CancellationIn(tenant_id=12, effective_date=today.isoformat()), _Request())
+        self.assertEqual(duplicate.exception.status_code, 409)
+
+        detail = main.tenant_detail(12, _Request())
+        self.assertEqual(detail["open_cancellation"]["id"], cancel_id)
+        rows = {row["tenant_id"]: row for row in main.tenants(_Request())["items"]}
+        self.assertEqual(rows[12]["cancel_date"], today.isoformat())
+        self.assertEqual(main.dashboard(_Request())["cancellations"]["scheduled"], 1)
+        self.assertEqual(main.dashboard(_Request())["cancellations"]["next"], today.isoformat())
+
+        done = main.update_cancellation(cancel_id, main.CancellationStatusIn(status="done"), _Request())
+        self.assertEqual(done["item"]["status"], "done")
+        self.assertEqual(main.cancellations(_Request())["summary"]["done_this_month"], 1)
+        self.assertEqual(main.tenant_detail(12, _Request())["open_cancellation"], None)
+
+        past = (today - timedelta(days=1)).isoformat()
+        second = main.create_cancellation(
+            main.CancellationIn(tenant_id=12, effective_date=past, reason="解約撤回の確認"), _Request())
+        self.assertTrue(main.cancellations(_Request(), tenant_id=12)["items"][0]["due"])
+        main.update_cancellation(second["item"]["id"], main.CancellationStatusIn(status="withdrawn"), _Request())
+        self.assertEqual(main.cancellations(_Request(), status="withdrawn")["summary"]["withdrawn"], 1)
+        main.delete_cancellation(second["item"]["id"], _Request())
+        self.assertEqual(main.cancellations(_Request(), status="withdrawn")["items"], [])
+        with self.assertRaises(main.HTTPException) as missing:
+            main.delete_cancellation(second["item"]["id"], _Request())
+        self.assertEqual(missing.exception.status_code, 404)
+
+    def test_notes_are_scoped_to_the_tenant(self):
+        main.sync(_Request())
+        note = main.add_tenant_note(12, main.NoteIn(body="  電話で利用状況を確認  "), _Request())
+        self.assertEqual(note["item"]["body"], "電話で利用状況を確認")
+        self.assertEqual(note["item"]["created_by"], "管理者")
+        self.assertEqual([row["body"] for row in main.tenant_detail(12, _Request())["notes"]],
+                         ["電話で利用状況を確認"])
+        self.assertEqual(main.tenant_detail(13, _Request())["notes"], [])
+        with self.assertRaises(main.HTTPException) as blank:
+            main.add_tenant_note(12, main.NoteIn(body="   "), _Request())
+        self.assertEqual(blank.exception.status_code, 422)
+        with self.assertRaises(main.HTTPException) as missing:
+            main.add_tenant_note(999, main.NoteIn(body="unknown tenant"), _Request())
+        self.assertEqual(missing.exception.status_code, 404)
+        with self.assertRaises(main.HTTPException) as wrong_tenant:
+            main.delete_tenant_note(13, note["item"]["id"], _Request())
+        self.assertEqual(wrong_tenant.exception.status_code, 404)
+        self.assertEqual(len(main.tenant_detail(12, _Request())["notes"]), 1)
+        main.delete_tenant_note(12, note["item"]["id"], _Request())
+        self.assertEqual(main.tenant_detail(12, _Request())["notes"], [])
 
     def test_expired_admin_session_is_reported(self):
         _Handler.unauthorized = True
@@ -279,6 +402,14 @@ class AdminSyncTests(unittest.TestCase):
         with self.assertRaises(main.HTTPException) as ctx:
             main.sync(_Request(csrf="wrong"))
         self.assertEqual(ctx.exception.status_code, 403)
+        with self.assertRaises(main.HTTPException) as cancel:
+            main.create_cancellation(
+                main.CancellationIn(tenant_id=12, effective_date=crm_time.today_jst().isoformat()),
+                _Request(csrf="wrong"))
+        self.assertEqual(cancel.exception.status_code, 403)
+        with self.assertRaises(main.HTTPException) as note:
+            main.add_tenant_note(12, main.NoteIn(body="csrf"), _Request(csrf="wrong"))
+        self.assertEqual(note.exception.status_code, 403)
 
     def test_session_is_required(self):
         class Anonymous:
@@ -410,6 +541,16 @@ class AdminSyncTests(unittest.TestCase):
         paid_body = _stream_bytes(paid).decode("utf-8")
         self.assertIn("INV-2026-0014", paid_body)
         self.assertNotIn("INV-2026-0011", paid_body)
+
+    def test_license_csv_honours_the_search_query(self):
+        main.sync(_Request())
+        scoped = main.export_licenses(_Request(), q="大阪")
+        body = _stream_bytes(scoped).decode("utf-8")
+        self.assertIn("大阪支社", body)
+        self.assertNotIn("本社 5台", body)
+        self.assertNotIn("全社 20台", body)
+        combined = main.export_licenses(_Request(), q="大阪", tenant_id=13)
+        self.assertEqual(_stream_bytes(combined).decode("utf-8").count("\n"), 1)
 
 
 class TimeStampStorageTests(unittest.TestCase):
